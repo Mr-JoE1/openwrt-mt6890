@@ -48,12 +48,13 @@ mediatek,evb6890v1_64_cpe_nand)
 	mt6890_per_port_vlans "switch0" "5t"
 	# stock: network.lan.ifname='eth0.1 eth0.2'
 	ucidef_set_interface_lan "eth0.1 eth0.2"
-	# Cellular WAN. "mtkmipc" is a PLACEHOLDER: the real proto handler
-	# (netifd-proto-mtkmipc) lands in P3. config_generate only writes
-	# interfaces that have a device and only knows static/dhcp/pppoe/
-	# ncm/qmi/mbim, so this entry does not yet produce network.wan; P3
-	# ships a uci-defaults that creates it (and migrates stock ql_mipc).
-	ucidef_set_interface "wan" protocol "mtkmipc"
+	# Cellular WAN on the mtkmipc proto (package mt6890-mtkmipc), stock
+	# equivalent: proto ql_mipc. config_generate only writes interfaces
+	# that have a device and only knows static/dhcp/pppoe/ncm/qmi/mbim,
+	# so this entry alone does not produce network.wan; mt6890-mtkmipc's
+	# uci-defaults 95-mt6890-wan-proto creates it (proto mtkmipc,
+	# auto_conf 1) and migrates a v3.1.1 proto-none ccmni wan back.
+	ucidef_set_interface "wan" protocol "mtkmipc" auto_conf "1"
 	;;
 esac
 

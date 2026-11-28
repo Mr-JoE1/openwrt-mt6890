@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# v3.2.0 C2: cellular wan on proto mtkmipc (stock: wan/wan2 proto ql_mipc,
+# ifname ccmni; the proto owns the bearer, the ccmni ifname and DNS).
+#  - v3.1.1 carry-over (sysupgrade keeps /etc/config/network): its boot
+#    script left network.wan proto 'none' + device ccmniN + a dns list.
+#    Convert it back: proto mtkmipc, drop device and dns, auto_conf 1 if
+#    unset. A proto-none wan on any other device is the user's: untouched.
+#  - no network.wan at all (board.d/02_network cannot emit a device-less
+#    interface through config_generate): create proto mtkmipc, auto_conf 1.
+# Any other existing wan proto is left alone. Idempotent; exit 0 so
+# /etc/init.d/boot deletes it.
+
+proto="$(uci -q get network.wan.proto)"
+dev="$(uci -q get network.wan.device)"
+
+if [ -z "$(uci -q get network.wan)" ]; then
+	uci -q set network.wan=interface
+	uci -q set network.wan.proto='mtkmipc'
+	uci -q set network.wan.auto_conf='1'
+	uci -q commit network
+	logger -t mt6890-wan "network.wan created: proto mtkmipc"
+	exit 0
+fi
+
+if [ "$proto" = none ]; then
+	case "$dev" in
+	ccmni*)
+		uci -q set network.wan.proto='mtkmipc'
+		uci -q delete network.wan.device
+		uci -q delete network.wan.dns
+		[ -n "$(uci -q get network.wan.auto_conf)" ] || \
+			uci -q set network.wan.auto_conf='1'
+		uci -q commit network
+		logger -t mt6890-wan "v3.1.1 wan (proto none, device $dev) migrated to proto mtkmipc"
+		;;
+	esac
+fi
+
+exit 0

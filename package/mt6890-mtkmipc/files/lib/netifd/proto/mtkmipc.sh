@@ -7,6 +7,8 @@
 # UCI options: stock ql_mipc superset
 #   apn auth username password iptype roamingtype iaapn iaiptype iaroamingtype
 #   rattype plmn mtu auto_conf retry bearer_bitmask iabearer_bitmask mode vlan
+#   pincode ql_conf (accepted for stock config parity, unused)
+#   mode: only 1 (routed); mode 2 (bridge) is refused, not ported
 # plus renamed/new:
 #   pdn  (stock "vlan": PDN index, NOT 802.1Q; 0 = primary, >0 = secondary)
 #   sim  (1|2|3; informational here, SIM switching is done by mt6890-modem)
@@ -40,6 +42,9 @@ proto_mtkmipc_init_config() {
 	proto_config_add_int vlan
 	proto_config_add_int pdn
 	proto_config_add_int sim
+	# stock ql_mipc.sh:43,61 config parity: accepted, unused here
+	proto_config_add_string pincode
+	proto_config_add_int ql_conf
 	proto_config_add_defaults
 }
 
@@ -54,6 +59,16 @@ mtkmipc_log() {
 }
 
 MTKMIPC_CLI_TIMEOUT="${MTKMIPC_CLI_TIMEOUT:-10}"
+# --data_call_act is the one call that legitimately runs long: the CLI
+# activates the PDN, then polls get_global_ipv6_addr every 2 s for the
+# SLAAC global address before printing its JSON (20-40 s observed on
+# device). Stock ql_mipc.sh:436 runs it with no bound at all; the generic
+# 10 s watchdog killed it mid-poll while the MD side had already
+# succeeded, leaving the proto to give up with CONNECT_FAILED_RETRY_LATER.
+# The dial call runs under this separate budget; every other call keeps
+# $MTKMIPC_CLI_TIMEOUT. Lock hold time grows accordingly (flock -w must
+# stay >= this budget; it is 120).
+MTKMIPC_DIAL_TIMEOUT="${MTKMIPC_DIAL_TIMEOUT:-60}"
 
 # mipc_wan_cli has no timeout and blocks forever when the MIPC server is
 # down (dead MD); cap every call so callers can react. POSIX sh (busybox).
@@ -132,6 +147,25 @@ mtkmipc_apn_provision() {
 	return 0
 }
 
+# Stock ql_mipc.sh:273-290: 5th char of /sys/kernel/ccci/boot == 5 means
+# the MD is in exception; re-read up to 12 times, 30 s apart, then give up.
+# File absent (no CCCI sysfs) => not an exception, proceed.
+# Returns 0 = MD usable, 1 = still in exception after all tries.
+mtkmipc_md_exception_wait() {
+	local boot="${MTKMIPC_CCCI_BOOT:-/sys/kernel/ccci/boot}"
+	local tries="${MTKMIPC_MD_EXC_TRIES:-12}" st
+	while [ "$tries" -gt 0 ]; do
+		[ -r "$boot" ] || return 0
+		st="$(cut -c 5 "$boot" 2>/dev/null | head -n 1)"
+		[ "$st" = 5 ] || return 0
+		tries=$((tries - 1))
+		[ "$tries" -eq 0 ] && return 1
+		mtkmipc_log "modem exception, retry: $tries tries left"
+		sleep "${MTKMIPC_MD_EXC_SLEEP:-30}"
+	done
+	return 0
+}
+
 proto_mtkmipc_setup() {
 	local interface="$1"
 	local apn auth username password iptype roamingtype iaapn iaiptype iaroamingtype
@@ -139,7 +173,14 @@ proto_mtkmipc_setup() {
 	local vlan pdn sim metric
 	local result cid ifname v4_addr v4_mask v4_gw v4_dns1 v4_dns2 v4_mtu
 	local v6_addr v6_prefix v6_gw v6_dns1 v6_dns2 v6_mtu clatd odu_addr odu_dhcp_offset
-	local sim_status tries cmd_args out dns state
+	local sim_status tries cmd_args out dns state imei imei_cache
+
+	if ! mtkmipc_md_exception_wait; then
+		mtkmipc_log "$interface: modem exception"
+		proto_notify_error "$interface" MODEM_EXCEPTION
+		proto_block_restart "$interface"
+		return 1
+	fi
 
 	mtkmipc_get_options
 
@@ -152,6 +193,15 @@ proto_mtkmipc_setup() {
 		return 1
 		;;
 	esac
+
+	# Bridge mode (stock ql_mipc.sh:335-339 + ql_mipc_setup_bridge, 749+)
+	# is not ported: refuse before any modem call instead of half-working.
+	if [ "$mode" = 2 ]; then
+		mtkmipc_log "$interface: mode 2 (bridge) is not supported"
+		proto_notify_error "$interface" BRIDGE_MODE_UNSUPPORTED
+		proto_block_restart "$interface"
+		return 1
+	fi
 
 	[ "$auto_conf" = 1 ] && mtkmipc_apn_provision
 	[ -z "$apn" ] && { apn=0; iaapn=0; }	# stock: empty APN => "0"
@@ -166,6 +216,33 @@ proto_mtkmipc_setup() {
 
 	mtkmipc_cli_locked --check_ia "$iaapn" "$rattype" "$iaiptype" "$iaroamingtype" \
 		"$username" "$password" "$auth" "$iabearer_bitmask" >/dev/null
+
+	# IMEI gate (stock ql_mipc.sh:364-372): cached IMEI, else ask the MD;
+	# none => no data call. Stock CLI error reply is "<x>:No IMEI:<n>".
+	imei_cache="${MTKMIPC_IMEI_CACHE:-/tmp/imei}"
+	imei=
+	[ -r "$imei_cache" ] && imei="$(head -n 1 "$imei_cache" 2>/dev/null)"
+	case "$imei" in *"No IMEI"*) imei= ;; esac
+	if [ -z "$imei" ]; then
+		imei="$(mtkmipc_cli_locked --get_imei | head -n 1)"
+		case "$imei" in *"No IMEI"*) imei= ;; esac
+	fi
+	if [ -z "$imei" ]; then
+		mtkmipc_log "$interface: no IMEI, not starting the data call"
+		proto_notify_error "$interface" NO_IMEI
+		proto_block_restart "$interface"
+		return 1
+	fi
+	echo "$imei" > "$imei_cache" 2>/dev/null
+
+	# netagent gate (stock ql_mipc.sh:374-379): mtk_netagent does the
+	# MD<->AP interface handshake (confirmInterfaceUpToMd); without it no
+	# downlink reaches ccmni. Not running => retry later, NO block.
+	if ! ${MTKMIPC_UBUS:-ubus} call service list 2>/dev/null | grep -q mtk_netagent; then
+		mtkmipc_log "$interface: waiting for mtk_netagent"
+		sleep 1
+		return 1
+	fi
 
 	sim_status="$(mtkmipc_cli_locked --show_sim_status)"
 	case "$sim_status" in
@@ -204,10 +281,20 @@ proto_mtkmipc_setup() {
 
 	tries="$retry"
 	while :; do
-		out="$(mtkmipc_cli_locked --data_call_act "$cmd_args")"
+		# the dial budget applies to this one call only: the override
+		# lives inside the command substitution (its own subshell), so
+		# it cannot leak into the other mtkmipc_cli_locked calls; the
+		# locked path (flock subshell) passes the environment through.
+		out="$(MTKMIPC_CLI_TIMEOUT="$MTKMIPC_DIAL_TIMEOUT" mtkmipc_cli_locked --data_call_act "$cmd_args")"
 		result=
 		json_load "$out" 2>/dev/null && json_get_var result result
 		[ "$result" = 0 ] && break
+		# stock ql_mipc.sh:444-448: sleep, re-check IA + registration,
+		# then count the try
+		sleep "${MTKMIPC_RETRY_SLEEP:-3}"
+		mtkmipc_cli_locked --check_ia "$iaapn" "$rattype" "$iaiptype" "$iaroamingtype" \
+			"$username" "$password" "$auth" "$iabearer_bitmask" >/dev/null
+		mtkmipc_cli_locked --check_nw_status >/dev/null
 		tries=$((tries - 1))
 		if [ "$tries" -le 0 ]; then
 			mtkmipc_log "$interface: data call failed (result='$result')"
@@ -215,7 +302,7 @@ proto_mtkmipc_setup() {
 			proto_block_restart "$interface"
 			return 1
 		fi
-		sleep "${MTKMIPC_RETRY_SLEEP:-3}"
+		mtkmipc_log "$interface: data call retry: $tries tries left"
 	done
 
 	json_get_vars cid ifname v4_addr v4_mask v4_gw v4_dns1 v4_dns2 v4_mtu \
@@ -225,6 +312,16 @@ proto_mtkmipc_setup() {
 		mtkmipc_log "$interface: data call reply lacks cid/ifname"
 		[ -n "$cid" ] && mtkmipc_cli_locked --data_call_deact "$cid" >/dev/null
 		proto_notify_error "$interface" INVALID_REPLY
+		return 1
+	fi
+
+	# stock ql_mipc.sh:478-485: the MD may activate and drop the PDN again
+	# (IPv6 global address check); only report an interface that is up.
+	# Not blocked: netifd re-runs setup. The CID is released here because
+	# no state file exists yet for teardown to find it.
+	if [ -z "$(${MTKMIPC_IP:-ip} link show "$ifname" up 2>/dev/null)" ]; then
+		mtkmipc_log "$ifname is down & re-connect"
+		mtkmipc_cli_locked --data_call_deact "$cid" >/dev/null
 		return 1
 	fi
 
@@ -248,19 +345,15 @@ proto_mtkmipc_setup() {
 		[ -n "$out" ] && dns="${dns:+$dns }$out"
 	done
 
-	if [ "$mode" = 2 ]; then
-		# bridge mode: addresses are handed to the LAN host by the modem
-		proto_init_update "$ifname" 1 1
-	else
-		proto_init_update "$ifname" 1
-		[ -n "$v4_addr" ] && proto_add_ipv4_address "$v4_addr" "${v4_mask:-32}"
-		[ -n "$v4_gw" ] && proto_add_ipv4_route "0.0.0.0" 0 "$v4_gw" "$v4_addr"
-		[ -n "$v6_addr" ] && proto_add_ipv6_address "$v6_addr" 128
-		[ -n "$v6_gw" ] && proto_add_ipv6_route "::" 0 "$v6_gw"
-		for out in $dns; do
-			proto_add_dns_server "$out"
-		done
-	fi
+	# routed mode only (mode 2 was refused above)
+	proto_init_update "$ifname" 1
+	[ -n "$v4_addr" ] && proto_add_ipv4_address "$v4_addr" "${v4_mask:-32}"
+	[ -n "$v4_gw" ] && proto_add_ipv4_route "0.0.0.0" 0 "$v4_gw" "$v4_addr"
+	[ -n "$v6_addr" ] && proto_add_ipv6_address "$v6_addr" 128
+	[ -n "$v6_gw" ] && proto_add_ipv6_route "::" 0 "$v6_gw"
+	for out in $dns; do
+		proto_add_dns_server "$out"
+	done
 	proto_set_keep 1
 	proto_add_data
 	json_add_string cid "$cid"
@@ -275,6 +368,11 @@ proto_mtkmipc_setup() {
 	[ -n "$odu_dhcp_offset" ] && json_add_string odu_dhcp_offset "$odu_dhcp_offset"
 	proto_close_data
 	proto_send_update "$interface"
+
+	# stock ql_mipc.sh:547-550: MTU clamping on the PDN, both zones
+	uci -q set firewall.@zone[0].mtu_fix='1'
+	uci -q set firewall.@zone[1].mtu_fix='1'
+	uci -q commit firewall
 
 	# Interface result summary on stdout (task contract; netifd logs it)
 	echo "ifname $ifname"

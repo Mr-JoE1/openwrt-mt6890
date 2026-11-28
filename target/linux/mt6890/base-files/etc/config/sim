@@ -1,0 +1,2 @@
+config sim 'sim_switch'
+		option defaultsim '1'

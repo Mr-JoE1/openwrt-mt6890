@@ -1,0 +1,10 @@
+Upstream: https://github.com/jerrykuku/luci-theme-argon
+Commit: 5d6a6e8b86ea9aee0f3cbb9637f9140414153a45 (master, vendored 2026-11-24)
+Upstream version: 3.2.0 (PKG_VERSION 3.2.0, PKG_RELEASE 20261124)
+
+Vendored for the D-Link DWR-2000M A3 (MT6890) OpenWrt 24.10 port,
+v3.2.0 stage E1. Tree trimmed for vendoring: .git .github .gitignore
+Screenshots docs tests tools README* RELEASE* removed; Makefile LICENSE
+htdocs less po root ucode compat kept. No other modification in E1
+(local changes, if any, land in later commits of this tree).
+v3.2.0 E5 (local): install trims ucode/template/themes/argon/footer.ut from the ipk — provided by mt6890-luci-footer instead (opkg file clash).

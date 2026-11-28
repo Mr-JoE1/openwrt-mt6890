@@ -46,21 +46,25 @@ Values come from the stock firmware, the live device tree and the stock UBI imag
 
 ## What works
 
-All functionality is covered by host-side mocked test suites that run the real shell code against a stubbed
-`mipc_wan_cli`, `datconf`/`wifi`, `dd-nand`, `mtd` and `ubiattach`, plus OpenWrt's own netifd/jshn helpers.
+**v3.2.0 (2026-11-28) is validated on hardware**: cold power cycle → cellular registration → data call → internet,
+with no manual steps. Every stage is also covered by host-side mocked test suites that run the real shell code against a
+stubbed `mipc_wan_cli`, `datconf`/`wifi`, `dd-nand`, `mtd` and `ubiattach`, plus OpenWrt's own netifd/jshn helpers.
 
-| Feature | Implementation | Mocked tests |
-|---|---|---|
-| **Cellular WAN** | netifd protocol `proto mtkmipc` ([`package/mt6890-mtkmipc`](package/mt6890-mtkmipc)), drives the stock `mipc_wan_cli` (MIPC over `/dev/ttyCMIPC*`), CID-tracked teardown, secondary PDN, auto APN | **51 / 51** |
-| **Wi-Fi** | netifd wireless handler `mtwifi` ([`package/mt6890-mtkwifi`](package/mt6890-mtkwifi)): renders UCI into the stock `.dat` profiles and drives the stock vendor Wi-Fi stack (`mt_wifi` + Lua `/sbin/wifi`) | **72 / 72** |
-| **A/B sysupgrade** | `platform.sh` + `mt6890-bootctl` ([`package/mt6890-sysupgrade`](package/mt6890-sysupgrade)): inactive-slot write, UBI attach verification, boot record switched last, stock-UCI migration | **89** of 120 |
-| **Boot-OK** | `/etc/init.d/mt6890-bootok`: resets the running slot's tries counter after a good boot | **31** of 120 |
-| **Image** | squashfs + UBIFS UBI container, 136/136 stock modules hash-verified inside the image (`scripts/verify-image.py`) | PASS |
+| Feature | Implementation | On device (v3.2.0) | Mocked tests |
+|---|---|---|---|
+| **Cellular WAN** | netifd protocol `proto mtkmipc` ([`package/mt6890-mtkmipc`](package/mt6890-mtkmipc)) with the stock dial sequence (modem-exception, IMEI, `mtk_netagent`, `check_ia`/`check_nw_status`, link-up gates), auto APN from the SIM, CID-tracked teardown; the full stock data-path chain (`mtk_netagent`, `ql_netd`, `ql_ril_service`, `atci_service`, `thermal_core`) runs under procd | **Works** – registered, bearer up, 8.8.8.8 reachable ~1 min after a cold boot | **698 / 698** |
+| **Wi-Fi** | netifd wireless handler `mtwifi` ([`package/mt6890-mtkwifi`](package/mt6890-mtkwifi)): renders UCI into the stock `.dat` profiles and drives the stock vendor Wi-Fi stack (`mt_wifi` + Lua `/sbin/wifi`) | **Works** – both APs (2.4 + 5 GHz) up, bridged into `br-lan` | **99 / 99** |
+| **A/B sysupgrade** | `platform.sh` + `mt6890-bootctl` ([`package/mt6890-sysupgrade`](package/mt6890-sysupgrade)): inactive-slot write, running slot proven from `/proc/cmdline` (refuses otherwise), UBI attach verification, boot record switched last, stock-UCI migration | **Works** – both slots upgraded with `sysupgrade -n`, `mt6890-bootctl confirm` disarms the fallback | **158 / 158** |
+| **LuCI** | LuCI + [Argon](https://github.com/jerrykuku/luci-theme-argon) 3.2.0 (default) and Bootstrap, port version in the footer (`/etc/mt6890_release`) | Works | in the image suite |
+| **Firewall / NAT** | fw3 + `iptables-legacy` (the vendor kernel has no `NF_TABLES`), LAN → cellular masquerade | Works | – |
+| **LEDs** | `mt6890-leds`: power, 4G/5G registration state (green = registered on LTE / NR), red while searching / modem down | Works (Wi-Fi LED pending, [#8](https://github.com/Mr-JoE1/openwrt-mt6890/issues/8)) | in `mtkmipc` suite |
 
-Total: **243 mocked test cases, 0 failures.**
+Total: **955 mocked test cases, 0 failures** (`mtkmipc` 698, `sysupgrade` 158, `mtkwifi` 99).
 
-Not covered: no LuCI views for `mtkmipc`/`mtwifi` yet, a single active SIM (secondary PDN only), no nl80211 (`iw`/`hostapd` don't apply to `mt_wifi`),
-fw3 + `iptables-legacy` instead of fw4/nftables (the vendor kernel has no `NF_TABLES`).
+Known gaps, tracked as issues: Wi-Fi status LED ([#8](https://github.com/Mr-JoE1/openwrt-mt6890/issues/8)), USB Type-C
+AT command port / `atcid` ([#9](https://github.com/Mr-JoE1/openwrt-mt6890/issues/9)), `opkg` core feed URL
+([#10](https://github.com/Mr-JoE1/openwrt-mt6890/issues/10)). Not planned: nl80211 (`iw`/`hostapd` don't apply to
+`mt_wifi`), fw4/nftables (kernel), a second active SIM (secondary PDN only).
 
 ## Architecture
 
@@ -155,9 +159,9 @@ Run the test suites. They need an OpenWrt tree that has built its host tools (`j
 
 ```sh
 export OPENWRT_TOP=$PWD/openwrt
-sh package/mt6890-mtkmipc/tests/run.sh       # 51 cases
-sh package/mt6890-mtkwifi/tests/run.sh       # 72 cases
-sh package/mt6890-sysupgrade/tests/run.sh    # 120 cases
+sh package/mt6890-mtkmipc/tests/run.sh       # 698 cases (~7 min)
+sh package/mt6890-mtkwifi/tests/run.sh       # 99 cases
+sh package/mt6890-sysupgrade/tests/run.sh    # 158 cases
 ```
 
 ## Repository layout
@@ -180,13 +184,15 @@ sh package/mt6890-sysupgrade/tests/run.sh    # 120 cases
 |---|---|
 | Hardware and firmware analysis | Done |
 | Target tree, vendor import, full image build | Done |
-| Cellular, Wi-Fi, A/B sysupgrade, bootok packages | Done, mocked tests 243/243 |
-| Image artefact verification | **PASS**: final factory image sha256 `4c17d32a…` (64 MiB UBI, 136/136 modules) |
-| On-device flash | **Pending.** The image has not been flashed to hardware yet. |
+| Cellular, Wi-Fi, A/B sysupgrade, bootok, LEDs, LuCI | Done, mocked tests 955/955 |
+| Image artefact verification | **PASS**: v3.2.0 factory image sha256 `0870c42b…` (64 MiB UBI), `scripts/verify-image.py` |
+| On-device flash | **Done.** v3.2.0 runs on both slots; A/B upgrade, fallback arming and `confirm` verified on hardware |
+| Cellular data end to end | **Done (v3.2.0).** Cold power cycle → registered → bearer → internet, no manual steps |
 
-Open questions that only hardware can answer: whether LK accepts a modified rootfs with the stock `rootfs_sig`, the
-preloader's exact tries threshold, and LK's `ubi.mtd=` rewrite for slot A. All three fail closed: the unit boots the
-untouched stock slot. Details are in the [Flash Plan](https://github.com/Mr-JoE1/openwrt-mt6890/wiki/Flash-Plan).
+Release: [`release/img.bin`](release/img.bin) is the v3.2.0 factory-rootfs UBI image (sha256 `0870c42bb582f5df4edeee0166b93f790ff54a93442ae0f61b402c127874a7b1`),
+[`release/img.manifest`](release/img.manifest) lists every package in it. From stock use `scripts/dwr2000m-flash.sh`; from an earlier
+release of this port copy `img.bin` to the device and run `sysupgrade -n /tmp/img.bin`, then `mt6890-bootctl confirm` once it is
+reachable again. Details in the [Flash Plan](https://github.com/Mr-JoE1/openwrt-mt6890/wiki/Flash-Plan).
 
 ## Why this exists
 

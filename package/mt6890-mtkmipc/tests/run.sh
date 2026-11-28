@@ -37,15 +37,42 @@ chmod +x "$T/bin/mipc_wan_cli"
 # ubus stub: record notify_proto payloads
 cat > "$T/bin/ubus" <<'EOF'
 #!/bin/sh
+# `call service list`: procd service table (mtk_netagent present unless
+# MOCK_UBUS_NETAGENT=0); anything else: record the last arg (notify payload)
+if [ "$*" = "call service list" ]; then
+	echo "service list" >> "${MOCK_UBUS_CALLS:-/dev/null}"
+	[ "${MOCK_UBUS_NETAGENT:-1}" = 0 ] && { echo '{ "network": { } }'; exit 0; }
+	echo '{ "mtk_netagent": { "instances": { "mtk_netagent": { "running": true } } } }'
+	exit 0
+fi
 for a in "$@"; do last="$a"; done
 echo "$last" >> "$MOCK_UBUS_LOG"
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/logger"
+# ip stub: `ip link show <if> up` prints a link line unless MOCK_IP_LINK=down
+cat > "$T/bin/ip" <<'EOF'
+#!/bin/sh
+echo "$*" >> "${MOCK_IP_LOG:-/dev/null}"
+if [ "$1 $2" = "link show" ]; then
+	[ "${MOCK_IP_LINK:-up}" = down ] && exit 0
+	echo "9: $3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN"
+fi
+exit 0
+EOF
+chmod +x "$T/bin/ip"
+# uci stub: record every call (proto writes firewall mtu_fix)
+cat > "$T/bin/uci" <<'EOF'
+#!/bin/sh
+echo "$*" >> "${MOCK_PROTO_UCI_LOG:-/dev/null}"
+exit 0
+EOF
+chmod +x "$T/bin/uci"
 chmod +x "$T/bin/ubus" "$T/bin/logger"
 
 export PATH="$T/bin:$TOP/staging_dir/host/bin:$PATH"
 export NETIFD_MAIN_DIR="$T/root/lib/netifd"
 export MTKMIPC_LOCK="$T/mtkmipc.lock" MTKMIPC_STATEDIR="$T/state"
+export MTKMIPC_IMEI_CACHE="$T/imei"
 export MOCK_MIPC_LOG="$T/argv.log" MOCK_UBUS_LOG="$T/ubus.log"
 export MTKMIPC_RETRY_SLEEP=0
 
@@ -171,7 +198,7 @@ proto teardown wan '{}'
 check "flock: lock file created" [ -e "$MTKMIPC_LOCK" ]
 
 # --- 9. apn-wan-setup.sh: boot-time guards (issue #2) ---
-# The retry-until-registered state machine itself (v3.1.1 item 2) is
+# The provisioning flow itself (v3.2.0 C1, stock mipc_wan.init role) is
 # covered by apn-retry.sh (section 12); here only the skip guards, which
 # must exit 0 before any modem call.
 APN="$PKG/files/lib/mt6890/apn-wan-setup.sh"
@@ -226,7 +253,6 @@ apn_run() { # apn_run [dt_node] (default: node does not exist); bounded
 	( PATH="$APNBIN:$PATH" \
 	  MTKMIPC_NETWORK_CFG="$APN_NET" \
 	  MTKMIPC_DT_BOOT="${1:-$T/apn/no-such-dt-node}" \
-	  MTKMIPC_MDINIT=/bin/false \
 	  timeout 60 sh "$APN" ) > "$T/apn-out" 2> "$T/apn-err"
 }
 apn_skipped() { # every guard: rc 0, no uci write, no modem call, logged
@@ -299,7 +325,7 @@ else
 	bad "radio-on.sh: no RESULT line"; cat "$T/radio.out"
 fi
 
-# --- 12. mt6890-apn retry-until-registered state machine (v3.1.1 item 2) ---
+# --- 12. mt6890-apn boot APN provisioning (v3.2.0 C1, stock mipc_wan.init) ---
 PROTO_SHELL="$PROTO_SHELL" sh "$HERE/apn-retry.sh" > "$T/apnr.out" 2>&1
 grep -E '^\[(PASS|FAIL)\] ' "$T/apnr.out"
 ap="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/apnr.out")"
@@ -319,6 +345,72 @@ if [ -n "$lp" ] && [ -n "$lf" ]; then
 	PASS=$((PASS + lp)); FAIL=$((FAIL + lf))
 else
 	bad "leds.sh: no RESULT line"; cat "$T/leds.out"
+fi
+
+# --- 14. import-stock.sh vendor payload: daemons, libstdc++, /etc (v3.2.0 A1/A2) ---
+OPENWRT_TOP="$TOP" sh "$HERE/import-stock.sh" > "$T/imp.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/imp.out"
+ip_="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/imp.out")"
+if_="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/imp.out")"
+if [ -n "$ip_" ] && [ -n "$if_" ]; then
+	PASS=$((PASS + ip_)); FAIL=$((FAIL + if_))
+else
+	bad "import-stock.sh: no RESULT line"; cat "$T/imp.out"
+fi
+
+# --- 15. mt6890-modem daemon start order (v3.2.0 A3) ---
+PROTO_SHELL="$PROTO_SHELL" OPENWRT_TOP="$TOP" sh "$HERE/modem-init.sh" > "$T/mi.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/mi.out"
+mp="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/mi.out")"
+mf="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/mi.out")"
+if [ -n "$mp" ] && [ -n "$mf" ]; then
+	PASS=$((PASS + mp)); FAIL=$((FAIL + mf))
+else
+	bad "modem-init.sh: no RESULT line"; cat "$T/mi.out"
+fi
+
+# --- 16. proto stock dial sequence gates (v3.2.0 B1-B5) ---
+PROTO_SHELL="$PROTO_SHELL" OPENWRT_TOP="$TOP" sh "$HERE/proto-dial.sh" > "$T/pd.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/pd.out"
+pp="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/pd.out")"
+pf="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/pd.out")"
+if [ -n "$pp" ] && [ -n "$pf" ]; then
+	PASS=$((PASS + pp)); FAIL=$((FAIL + pf))
+else
+	bad "proto-dial.sh: no RESULT line"; cat "$T/pd.out"
+fi
+
+# --- 17. uci-defaults wan migration v3.1.1 proto none -> mtkmipc (v3.2.0 C2) ---
+PROTO_SHELL="$PROTO_SHELL" OPENWRT_TOP="$TOP" sh "$HERE/wan-migrate.sh" > "$T/wm.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/wm.out"
+wp="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/wm.out")"
+wf="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/wm.out")"
+if [ -n "$wp" ] && [ -n "$wf" ]; then
+	PASS=$((PASS + wp)); FAIL=$((FAIL + wf))
+else
+	bad "wan-migrate.sh: no RESULT line"; cat "$T/wm.out"
+fi
+
+# --- 18. target image bits: concrete iptables CLI packages (v3.2.0 D3) ---
+OPENWRT_TOP="$TOP" sh "$HERE/target-image.sh" > "$T/ti.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/ti.out"
+tp="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/ti.out")"
+tf="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/ti.out")"
+if [ -n "$tp" ] && [ -n "$tf" ]; then
+	PASS=$((PASS + tp)); FAIL=$((FAIL + tf))
+else
+	bad "target-image.sh: no RESULT line"; cat "$T/ti.out"
+fi
+
+# --- 19. mt6890-simswitch SIM slot select at boot (v3.2.0 D5, stock sim_switch) ---
+PROTO_SHELL="$PROTO_SHELL" OPENWRT_TOP="$TOP" sh "$HERE/sim-switch.sh" > "$T/sim.out" 2>&1
+grep -E '^\[(PASS|FAIL)\] ' "$T/sim.out"
+sp="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\1/p' "$T/sim.out")"
+sf="$(sed -n 's/^RESULT: \([0-9]*\) passed, \([0-9]*\) failed$/\2/p' "$T/sim.out")"
+if [ -n "$sp" ] && [ -n "$sf" ]; then
+	PASS=$((PASS + sp)); FAIL=$((FAIL + sf))
+else
+	bad "sim-switch.sh: no RESULT line"; cat "$T/sim.out"
 fi
 
 echo "RESULT: $PASS passed, $FAIL failed"

@@ -10,6 +10,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$(cd "$HERE/.." && pwd)"
 TOP="${OPENWRT_TOP:-$(cd "$PKG/../.." && pwd)}"
+PROJ="$(cd "$TOP/.." && pwd)"
 F="$PKG/files"
 
 if [ -z "${TEST_SHELL:-}" ]; then
@@ -178,12 +179,44 @@ check "B running (cmdline ubi.mtd=42) -> target a (rootfs_a mtd29)" eq "$(sed -n
 reset_flash "$A_ACT" "ubi.mtd=rootfs_a"
 P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null
 check "cmdline ubi.mtd=<name> form -> target b" eq "$(sed -n 's/^target=//p' "$MT6890_INTENT")" b
-reset_flash "$B_ACT" "console=ttyS0"
-P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null
-check "no ubi.mtd=, misc B active -> target a (source misc)" eq "$(sed -n 's/^target=//p;s/^source=//p' "$MT6890_INTENT" | tr '\n' ' ')" "a misc "
+# v3.2.0 D2: running slot must be provable from the cmdline - no misc guess
+reset_flash "$B_ACT" "console=ttyS0 root=/dev/ubiblock0_0"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>"$T/err"; rc=$?
+check "D2: no ubi.mtd=, misc B active -> REFUSED (no misc guess), no intent" [ $rc -ne 0 ] && [ ! -f "$MT6890_INTENT" ]
+check "D2:   logs REFUSED + no ubi.mtd=" has "$T/err" "REFUSED - no ubi.mtd="
 reset_flash "$A_ACT" "console=ttyS0"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null; rc=$?
+check "D2: no ubi.mtd=, misc A active -> REFUSED, no intent" [ $rc -ne 0 ] && [ ! -f "$MT6890_INTENT" ]
+reset_flash "$A_ACT" "root=/dev/ubiblock0_0 rootfstype=squashfs ubi.mtd=42"
+# mtd42 is "system"; rootfs_b still exists (mtd43), so a misc guess could
+# pick a target - the running slot is still not provable
+sed 's/"rootfs_b"/"system"/' "$MT6890_PROC_MTD" > "$T/p" && cp "$T/p" "$MT6890_PROC_MTD"
+echo 'mtd43: 00400000 00040000 "rootfs_b"' >> "$MT6890_PROC_MTD"; ff 4194304 > "$T/dev/mtd43"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>"$T/err"; rc=$?
+check "D2: ubi.mtd=42 naming 'system' in /proc/mtd -> REFUSED, no intent" [ $rc -ne 0 ] && [ ! -f "$MT6890_INTENT" ]
+check "D2:   logs raw ubi.mtd= and the /proc/mtd line it resolved to" has "$T/err" 'ubi.mtd=42 -> /proc/mtd: mtd42: 00400000 00040000 "system"'
+reset_flash "$A_ACT" "ubi.mtd=77"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>"$T/err"; rc=$?
+check "D2: ubi.mtd=77 (no such mtd) -> REFUSED" [ $rc -ne 0 ] && [ ! -f "$MT6890_INTENT" ] && has "$T/err" "ubi.mtd=77 -> /proc/mtd: <no such mtd>"
+reset_flash "$A_ACT" "ubi.mtd=rootfs_c"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null; rc=$?
+check "D2: ubi.mtd=<unknown name> -> REFUSED" [ $rc -ne 0 ] && [ ! -f "$MT6890_INTENT" ]
+reset_flash "$A_ACT" "root=/dev/ubiblock0_0 rootfstype=squashfs ubi.mtd=42"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>"$T/err"; rc=$?
+check "D2: device cmdline ubi.mtd=42 = rootfs_b (misc says A) -> target a" [ $rc -eq 0 ] && eq "$(sed -n 's/^current=//p;s/^target=//p;s/^source=//p' "$MT6890_INTENT" | tr '\n' ' ')" "b a cmdline "
+check "D2:   logs the resolved /proc/mtd line" has "$T/err" 'ubi.mtd=42 -> /proc/mtd: mtd42: 00400000 00040000 "rootfs_b"'
+check "D2:   warns misc/running mismatch" has "$T/err" "WARNING: misc selects slot a but running from b"
+# do_upgrade re-proves the running slot before the first write
+reset_flash "$A_ACT" "ubi.mtd=29"
 P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null
-check "no ubi.mtd=, misc A active -> target b" eq "$(sed -n 's/^target=//p' "$MT6890_INTENT")" b
+echo "console=ttyS0" > "$MT6890_CMDLINE"
+P "platform_do_upgrade '$T/img/factory.bin'" >"$T/out" 2>&1; rc=$?
+check "D2: do_upgrade with cmdline proof gone -> REFUSED, nothing written" [ $rc -ne 0 ] && hasnt "$MOCK_LOG" "^mtd" && hasnt "$MOCK_LOG" "^dd-nand" && has "$T/out" "not provable"
+reset_flash "$A_ACT" "ubi.mtd=29"
+P "platform_pre_upgrade '$T/img/factory.bin'" 2>/dev/null
+echo "ubi.mtd=42" > "$MT6890_CMDLINE"
+P "platform_do_upgrade '$T/img/factory.bin'" >"$T/out" 2>&1; rc=$?
+check "D2: do_upgrade running slot changed since pre_upgrade -> REFUSED" [ $rc -ne 0 ] && hasnt "$MOCK_LOG" "^mtd" && hasnt "$MOCK_LOG" "^dd-nand"
 reset_flash "$B_ACT" "ubi.mtd=29"
 P "platform_pre_upgrade '$T/img/factory.bin'" 2>"$T/err"
 check "misc says B but running A (fallback) -> target b, warns" eq "$(sed -n 's/^target=//p' "$MT6890_INTENT")$(grep -c WARNING "$T/err")" b1
@@ -267,6 +300,25 @@ BC status > "$T/st"
 check "status: active=a reserved=b booted=a" eq "$(grep '^active=\|^reserved=\|^booted=' "$T/st" | tr '\n' ' ')" "active=a reserved=b booted=a "
 check "status: source misc mtd3 +2048" has "$T/st" "^source=misc:$T/dev/mtd3+2048\$"
 check "status: copies consistent" has "$T/st" "^copies_consistent=yes\$"
+check "D2 status: cmdline_mtd=29 cmdline_part=rootfs_a booted=a target=b" eq "$(grep '^cmdline_mtd=\|^cmdline_part=\|^booted=\|^target=' "$T/st" | tr '\n' ' ')" "cmdline_mtd=29 cmdline_part=rootfs_a booted=a target=b "
+echo "root=/dev/ubiblock0_0 rootfstype=squashfs ubi.mtd=42" > "$MT6890_CMDLINE"
+check "D2 status: ubi.mtd=42 -> rootfs_b booted=b target=a" eq "$(BC status | grep '^cmdline_mtd=\|^cmdline_part=\|^booted=\|^target=' | tr '\n' ' ')" "cmdline_mtd=42 cmdline_part=rootfs_b booted=b target=a "
+echo "console=ttyS0" > "$MT6890_CMDLINE"
+check "D2 status: no ubi.mtd= -> cmdline_mtd=none booted=unknown target=refused" eq "$(BC status | grep '^cmdline_mtd=\|^cmdline_part=\|^booted=\|^target=' | tr '\n' ' ')" "cmdline_mtd=none cmdline_part=unknown booted=unknown target=refused "
+echo "ubi.mtd=13" > "$MT6890_CMDLINE"
+check "D2 status: ubi.mtd=13 (mcf2_b) -> booted=unknown target=refused" eq "$(BC status | grep '^cmdline_mtd=\|^cmdline_part=\|^booted=\|^target=' | tr '\n' ' ')" "cmdline_mtd=13 cmdline_part=mcf2_b booted=unknown target=refused "
+# v3.2.0 D4: port version stamp (/etc/mt6890_release) in status
+REL="$TOP/target/linux/mt6890/base-files/etc/mt6890_release"
+check "D4: release stamp shipped: MT6890_PORT_VERSION=v3.2.0" grep -qx 'MT6890_PORT_VERSION=v3.2.0' "$REL"
+check "D4: status prints port_version=v3.2.0 (from the stamp)" \
+	has /dev/stdin "^port_version=v3.2.0\$" <<-EOF
+$(MT6890_RELEASE="$REL" $TEST_SHELL "$F/usr/bin/mt6890-bootctl" status 2>/dev/null)
+EOF
+check "D4: status without the stamp -> port_version=unknown" \
+	has /dev/stdin "^port_version=unknown\$" <<-EOF
+$(MT6890_RELEASE="$T/missing-release" $TEST_SHELL "$F/usr/bin/mt6890-bootctl" status 2>/dev/null)
+EOF
+echo "ubi.mtd=29" > "$MT6890_CMDLINE"
 BC set b >/dev/null 2>&1
 check "set b -> status active=b" eq "$(BC status | sed -n 's/^active=//p')" b
 check "set b -> b_tries=03 b_success=00" has /dev/stdin "b_prio=0f b_tries=03 b_success=00" <<-EOF
@@ -458,55 +510,9 @@ if [ -z "$UCI_BIN" ]; then
 else
 	C="$T/etc/config"; R="$T/rom/etc/config"
 	mkdir -p "$C" "$R"
-	# vendor UI profile package name: single source of truth is the migration script
-	PP="$(sed -n 's/^drop_\([A-Za-z0-9_]*\)() {.*/\1/p' "$F/etc/uci-defaults/95-mt6890-uci-migrate")"
-	: > "$C/network"; : > "$C/$PP"
-	# stock-shaped network + vendor UI profile fixture (structure of a stock
-	# 19.07 UCI dump; carrier values replaced by placeholders)
-	"$UCI_BIN" -c "$C" batch >/dev/null 2>&1 <<-EOF
-	set network.loopback=interface
-	set network.loopback.ifname='lo'
-	set network.loopback.proto='static'
-	set network.loopback.ipaddr='127.0.0.1'
-	set network.loopback.netmask='255.0.0.0'
-	set network.lan=interface
-	set network.lan.type='bridge'
-	set network.lan.ifname='eth0.1 eth0.2'
-	set network.lan.proto='static'
-	set network.lan.ipaddr='192.168.1.1'
-	set network.lan.netmask='255.255.255.0'
-	set network.lan.ip6assign='60'
-	set network.wan=interface
-	set network.wan.proto='ql_mipc'
-	set network.wan.ifname='ccmni'
-	set network.wan.mode='AUTO'
-	set network.wan.pppoe_username='user'
-	set network.wan.pppoe_password='pass'
-	set network.wan.apn='apn1.example'
-	set network.wan.plmn='00101'
-	set network.wan2=interface
-	set network.wan2.proto='ql_mipc'
-	set network.wan2.ifname='ccmni'
-	set network.wan2.apn='apn2.example'
-	set network.wan2.iaapn='ia.apn2.example'
-	set network.wan2.iptype='3'
-	set network.wan2.vlan='2'
-	set network.wan2.static_route1='198.51.100.10'
-	set network.wan2.static_route2='198.51.100.11'
-	set network.wan2.auto_conf='0'
-	set network.clatd=interface
-	set network.clatd.proto='464xlat'
-	set network.clatd.tunlink='wan'
-	set $PP.system=$PP
-	set $PP.mobile=profile
-	set $PP.wireless=profile
-	set $PP.login=true
-	set $PP.traffic=daemon
-	set $PP.apnDefault=apnDefault
-	set $PP.wps=pbc
-	set $PP.parentalControl=profile
-	set $PP.openVPN=vpn
-	EOF
+	: > "$C/network"; : > "$C/stoneoim"
+	# stock network + stoneoim straight from the evidence dump (named sections)
+	grep -e '^network\.' -e '^stoneoim\.' "$PROJ/evidence/uci-full.txt" | sed 's/^/set /' | "$UCI_BIN" -c "$C" batch >/dev/null 2>&1
 	"$UCI_BIN" -c "$C" commit
 	cat > "$C/wireless" <<-'EOF'
 	config wifi-iface
@@ -516,18 +522,18 @@ else
 	cp "$PKG/../mt6890-mtkwifi/files/etc/config/wireless" "$R/wireless"
 	export MT6890_UCI="$UCI_BIN" MT6890_UCI_CONF="$C" MT6890_ROM_CONF="$R" MIGRATE_LOG="$T/migrate.log"
 	G() { "$UCI_BIN" -c "$C" -q get "$1"; }
-	check "fixture: stock wan proto ql_mipc, apn set" eq "$(G network.wan.proto) $(G network.wan.apn)" "ql_mipc apn1.example"
+	check "fixture: stock wan proto ql_mipc, apn du" eq "$(G network.wan.proto) $(G network.wan.apn)" "ql_mipc du"
 	$TEST_SHELL "$F/etc/uci-defaults/95-mt6890-uci-migrate"; rc=$?
 	check "migration exits 0" [ $rc -eq 0 ]
 	check "wan: proto ql_mipc -> mtkmipc" eq "$(G network.wan.proto)" mtkmipc
-	check "wan: APN preserved" eq "$(G network.wan.apn)" apn1.example
-	check "wan: plmn preserved" eq "$(G network.wan.plmn)" 00101
+	check "wan: APN 'du' preserved" eq "$(G network.wan.apn)" du
+	check "wan: plmn preserved" eq "$(G network.wan.plmn)" 42403
 	check "wan: ifname ccmni and mode AUTO dropped" eq "$(G network.wan.ifname)|$(G network.wan.mode)" "|"
 	check "wan2: proto mtkmipc, vlan 2 -> pdn 2" eq "$(G network.wan2.proto) $(G network.wan2.pdn) [$(G network.wan2.vlan)]" "mtkmipc 2 []"
-	check "wan2: apn/iaapn/iptype/auto_conf preserved" eq "$(G network.wan2.apn) $(G network.wan2.iaapn) $(G network.wan2.iptype) $(G network.wan2.auto_conf)" "apn2.example ia.apn2.example 3 0"
+	check "wan2: apn/iaapn/iptype/auto_conf preserved" eq "$(G network.wan2.apn) $(G network.wan2.iaapn) $(G network.wan2.iptype) $(G network.wan2.auto_conf)" "uenms etisalat.ae 3 0"
 	check "lan / clatd untouched" eq "$(G network.lan.proto) $(G network.clatd.proto)" "static 464xlat"
-	check "vendor UI profile package dropped" [ ! -f "$C/$PP" ]
-	check "log names dropped profile sections" has "$T/migrate.log" "$PP: dropped package.*apnDefault(apnDefault)"
+	check "stoneoim package dropped" [ ! -f "$C/stoneoim" ]
+	check "log names dropped stoneoim sections" has "$T/migrate.log" "stoneoim: dropped package.*apnDefault(apnDefault)"
 	check "log notes unknown wan options (pppoe_*, static_route*)" has "$T/migrate.log" "network.wan2: option 'static_route1' is not used"
 	check "stock wireless replaced by mt6890-mtkwifi default" cmp -s "$R/wireless" "$C/wireless"
 	check "stock wireless kept aside" [ -f "$C/wireless.stock-migrated" ]

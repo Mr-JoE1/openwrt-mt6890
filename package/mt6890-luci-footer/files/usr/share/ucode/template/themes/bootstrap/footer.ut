@@ -1,3 +1,4 @@
+{% import { readfile } from 'fs'; %}
 		{% if (!blank_page): %}
 		</div>
 		<footer>
@@ -12,8 +13,10 @@
 					/ {{ _('Lua compatibility mode active') }}
 				{% endif %}
 			</span>
+		{% let portver = 'port'; %}
+		{% try { let portmatch = match(readfile('/etc/mt6890_release'), /MT6890_PORT_VERSION=(\S+)/); if (portmatch) portver = 'port ' + portmatch[1]; } catch(e) { } %}
 		<span style="margin-top:4px;font-size:12px;display:inline-block">
-			D-Link DWR-2000M A3 (MT6890) port &mdash; developed &amp; maintained by
+			D-Link DWR-2000M A3 (MT6890) {{ portver }} &mdash; developed &amp; maintained by
 			<a href="https://github.com/Mr-JoE1" target="_blank" rel="noreferrer">Maher</a>
 		</span>
 			<ul class="breadcrumb pull-right" id="modemenu" style="display:none"></ul>

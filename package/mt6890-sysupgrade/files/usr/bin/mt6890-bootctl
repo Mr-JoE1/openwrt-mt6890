@@ -6,7 +6,11 @@
 # mt6890-bootctl - inspect / change the MT6890 A/B boot slot (misc record).
 # All logic lives in /lib/upgrade/mt6890-bootctl.sh (shared with sysupgrade).
 #
-#   mt6890-bootctl status          active (next-boot) slot, booted slot, record
+#   mt6890-bootctl status          active (next-boot) slot, booted slot, record;
+#                                  cmdline_mtd/cmdline_part (raw ubi.mtd= and the
+#                                  /proc/mtd name), target = slot sysupgrade
+#                                  would write (other of booted) or "refused";
+#                                  port_version from /etc/mt6890_release
 #   mt6890-bootctl set <a|b>       make <slot> the next-boot slot (tries=3)
 #   mt6890-bootctl rollback        set the slot that is NOT running, then
 #                                  print "reboot to apply" (does not reboot)
@@ -41,7 +45,15 @@ cmd_status() {
 	else
 		echo "reserved=unknown"
 	fi
+	echo "cmdline_mtd=$(mt6890_cmdline_mtd || echo none)"
+	echo "cmdline_part=$(mt6890_cmdline_part || echo unknown)"
 	echo "booted=$boot"
+	if [ "$boot" = a ] || [ "$boot" = b ]; then
+		echo "target=$(mt6890_slot_other "$boot")"
+	else
+		echo "target=refused"
+	fi
+	echo "port_version=$(mt6890_port_version || echo unknown)"
 	echo "source=misc:$(mt6890_misc_dev)+$MT6890_BC_OFF"
 	echo "a_prio=$(mt6890_bc_byte "$rec" 8) a_tries=$(mt6890_bc_byte "$rec" 9) a_success=$(mt6890_bc_byte "$rec" 10) a_uptype=$(mt6890_bc_byte "$rec" 11)"
 	echo "b_prio=$(mt6890_bc_byte "$rec" 12) b_tries=$(mt6890_bc_byte "$rec" 13) b_success=$(mt6890_bc_byte "$rec" 14) b_uptype=$(mt6890_bc_byte "$rec" 15)"

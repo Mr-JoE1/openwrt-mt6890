@@ -38,6 +38,8 @@ define Package/mt6890-mtkmipc/install
 	$(INSTALL_BIN) ./files/lib/mt6890/apn-wan-setup.sh $(1)/lib/mt6890/
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/mt6890-apn $(1)/etc/init.d/
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/95-mt6890-wan-proto $(1)/etc/uci-defaults/
 endef
 
 # Boot enablement the standard OpenWrt way (the old hand-made

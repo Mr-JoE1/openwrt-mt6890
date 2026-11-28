@@ -34,7 +34,8 @@ reap() {
 	[ -f "$HANG_PIDS" ] || return 0
 	while read -r p; do kill "$p" 2>/dev/null; done < "$HANG_PIDS"
 }
-trap 'reap; rm -rf "$T"' EXIT INT TERM
+MARK=
+trap 'reap; [ -n "$MARK" ] && pkill -KILL -f -- "$MARK" 2>/dev/null; rm -rf "$T"' EXIT INT TERM
 mkdir -p "$T/bin"
 
 cat > "$T/bin/mipc_wan_cli" <<EOF
@@ -129,6 +130,7 @@ leds() { echo "$(br $PWR)$(br $G4)$(br $G5)$(br $R4)$(br $R5)"; } # pwr 4G 5G 4R
 run_leds() { # run_leds <polls> <seq words...>; sets rc
 	p="$1"; shift
 	( PATH="$T/bin:$PATH" MOCK_SEQ="$*" MT6890_LEDS_SYSFS="$SYS" \
+	  MT6890_LEDS_LOCK="$T/leds.lock" MT6890_LEDS_PIDFILE="$T/leds.pid" \
 	  MT6890_LEDS_POLLS="$p" timeout 120 $SH -c "$BODY" ) > "$T/out" 2> "$T/err"
 	rc=$?
 }
@@ -249,6 +251,124 @@ run_leds 2 lte lte
 check "missing node: rc 0" [ "$rc" -eq 0 ]
 check "missing node: not created" [ ! -e "$SYS/$G4" ]
 check "missing node: others still driven" [ "$(br $PWR)$(br $R4)$(br $R5)" = 100 ]
+
+# --- L5. v3.2.0 D1: single-instance loop + clean stop ---
+# Loops run in the background with an unbounded poll count; each body
+# carries a marker comment ($T) so `pgrep -f` counts only this test's
+# processes (the loop and the subshells it forks share its argv).
+MARK="mt6890-leds-test-$$-$(basename "$T")"
+MBODY="# $MARK
+$BODY"
+LK="$T/leds.lock" PF="$T/leds.pid"
+# survivors (old code: stop leaves the loop running) are killed after the
+# checks so a RED run ends instead of waiting forever
+reap_mark() { pkill -KILL -f -- "$MARK" 2>/dev/null; return 0; }
+nproc_mark() { pgrep -f -- "$MARK" 2>/dev/null | wc -l | tr -d ' '; }
+start_bg() { # start_bg <setsid|plain> <seq...>; pid of the loop -> $bgpid
+	m="$1"; shift
+	if [ "$m" = setsid ]; then
+		PATH="$T/bin:$PATH" MOCK_SEQ="$*" MT6890_LEDS_SYSFS="$SYS" \
+		MT6890_LEDS_LOCK="$LK" MT6890_LEDS_PIDFILE="$PF" \
+		setsid $SH -c "$MBODY" > /dev/null 2>&1 &
+	else
+		PATH="$T/bin:$PATH" MOCK_SEQ="$*" MT6890_LEDS_SYSFS="$SYS" \
+		MT6890_LEDS_LOCK="$LK" MT6890_LEDS_PIDFILE="$PF" \
+		$SH -c "$MBODY" > /dev/null 2>&1 &
+	fi
+	bgpid=$!
+}
+wait_pidfile() { # wait_pidfile [<pid>]: until the pidfile names <pid> (default $bgpid)
+	w="${1:-$bgpid}" i=0
+	while [ "$(cat "$PF" 2>/dev/null)" != "$w" ] && [ "$i" -lt 50 ]; do
+		"$REAL_SLEEP" 0.1; i=$((i + 1))
+	done
+}
+do_stop() {
+	$SH -c "
+	logger() { echo \"\$*\" >> '$MOCK_LOGGER_LOG'; }
+	. '$INIT'
+	MT6890_LEDS_PIDFILE='$PF' stop_service
+	" > /dev/null 2>&1
+}
+wait_gone() { i=0; while [ "$(nproc_mark)" -ne 0 ] && [ "$i" -lt 50 ]; do "$REAL_SLEEP" 0.1; i=$((i + 1)); done; }
+second_run() { # second loop started while the first holds the lock (bounded)
+	( PATH="$T/bin:$PATH" MOCK_SEQ="lte lte" MT6890_LEDS_SYSFS="$SYS" \
+	  MT6890_LEDS_LOCK="$LK" MT6890_LEDS_PIDFILE="$PF" \
+	  MT6890_LEDS_POLLS=3 timeout 30 $SH -c "$MBODY" ) > /dev/null 2>&1
+	rc2=$?
+}
+
+if command -v pgrep >/dev/null 2>&1 && command -v flock >/dev/null 2>&1 && \
+   command -v setsid >/dev/null 2>&1; then
+	for mode in plain setsid; do
+		reset; rm -f "$LK" "$PF"
+		# long run: steady lte; MD-down words keep a hung CLI child around
+		seq="lte"; k=0; while [ "$k" -lt 200 ]; do seq="$seq lte"; k=$((k + 1)); done
+		[ "$mode" = setsid ] && seq="mdown mdown $seq"
+		start_bg "$mode" $seq
+		first="$bgpid"
+		wait_pidfile
+		check "single[$mode]: first loop records its pid" [ "$(cat "$PF" 2>/dev/null)" = "$first" ]
+		check "single[$mode]: first loop running" kill -0 "$first"
+		second_run
+		check "single[$mode]: second loop exits at once (rc 0)" [ "$rc2" -eq 0 ]
+		check "single[$mode]: second loop logs already running" has "$MOCK_LOGGER_LOG" "already running"
+		check "single[$mode]: pidfile still names the first loop" [ "$(cat "$PF" 2>/dev/null)" = "$first" ]
+		check "single[$mode]: first loop still running" kill -0 "$first"
+		check "single[$mode]: lock not kept by the running loop (children never inherit it)" flock -n "$LK" true
+		second_run
+		check "single[$mode]: third start refused too" [ "$(cnt "$MOCK_LOGGER_LOG" 'already running')" -eq 2 ]
+		check "single[$mode]: lock busy => immediate exit" eval "flock '$LK' sh -c 'PATH=\"$T/bin:\$PATH\" MT6890_LEDS_LOCK=\"$LK\" MT6890_LEDS_PIDFILE=\"$T/other.pid\" MT6890_LEDS_POLLS=1 timeout 5 $SH -c \"\$0\"' \"\$MBODY\" >/dev/null 2>&1 && has '$MOCK_LOGGER_LOG' 'already starting' && [ ! -e '$T/other.pid' ]"
+		if [ "$mode" = setsid ]; then
+			# one loop inside a probe window: the probe subshell is a fork of
+			# the loop shell with the same argv, so ps/grep sees >1 "loop"
+			mx=0 k=0
+			while [ "$k" -lt 15 ]; do
+				n=$(nproc_mark); [ "$n" -gt "$mx" ] && mx="$n"
+				"$REAL_SLEEP" 0.1; k=$((k + 1))
+			done
+			check "single[$mode]: one loop shows >1 ps entries (probe fork)" [ "$mx" -ge 2 ]
+		fi
+		do_stop
+		wait_gone
+		check "stop[$mode]: zero loops left" [ "$(nproc_mark)" -eq 0 ]
+		check "stop[$mode]: loop pid gone" eval "! kill -0 $first 2>/dev/null"
+		check "stop[$mode]: pidfile removed" [ ! -e "$PF" ]
+		check "stop[$mode]: lock free again" flock -n "$LK" true
+		check "stop[$mode]: logged" has "$MOCK_LOGGER_LOG" "stopped poll loop pid $first"
+		reap_mark; wait "$first" 2>/dev/null
+	done
+	check "stop: hung CLI children killed too" eval "! alive"
+	# procd respawn path: procd TERMs the instance pid (or it dies), procd
+	# starts a new one -> the new loop takes the lock; never two loops
+	reset; rm -f "$LK" "$PF"
+	seq="lte"; k=0; while [ "$k" -lt 200 ]; do seq="$seq lte"; k=$((k + 1)); done
+	start_bg plain $seq; old="$bgpid"; wait_pidfile
+	kill -TERM "$old" 2>/dev/null; wait "$old" 2>/dev/null
+	# dash leaves the pidfile (no EXIT trap on a signal), bash removes it;
+	# force the stale case, it is the one that must not block a respawn
+	echo "$old" > "$PF"
+	check "respawn: old loop dead, pidfile stale" eval "! kill -0 $old 2>/dev/null"
+	start_bg plain $seq; new="$bgpid"; wait_pidfile
+	check "respawn: new loop owns the pidfile" [ "$(cat "$PF" 2>/dev/null)" = "$new" ]
+	check "respawn: new loop got the lock (not refused)" hasnt "$MOCK_LOGGER_LOG" "already running"
+	second_run
+	check "respawn: a further start is still refused" has "$MOCK_LOGGER_LOG" "already running"
+	do_stop; wait_gone
+	check "respawn: zero loops after stop" [ "$(nproc_mark)" -eq 0 ]
+	reap_mark; wait "$new" 2>/dev/null
+	# stop with no loop / garbage pidfile: no error, nothing killed
+	reset; echo "garbage" > "$PF"
+	do_stop; rcs=$?
+	check "stop: garbage pidfile tolerated" [ "$rcs" -eq 0 ]
+	check "stop: garbage pidfile removed" [ ! -e "$PF" ]
+	# a normal bounded run removes its own pidfile on exit
+	reset; rm -f "$PF"
+	run_leds 2 lte lte
+	check "pidfile: removed on normal exit" [ ! -e "$T/leds.pid" ]
+else
+	bad "single/stop: host pgrep/flock/setsid missing"
+fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

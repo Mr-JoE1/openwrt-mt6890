@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+# SIM slot selection at boot (v3.2.0 D5) - port of stock
+# etc/init.d/sim_switch (rc.d S99sim_switch / K01sim_switch, START=99,
+# STOP=01, USE_PROCD=1, start_service only, no stop). Stock reads
+# `uci get sim.sim_switch.defaultsim` and, for values 1|2|3, selects the
+# SIM slot - one sysfs line + four AT commands per branch, verbatim:
+#   1: "USIM0 A ON,USIM1 A OFF"  + AT+ESIMMAP=1
+#   2: "USIM0 B ON,USIM1  A OFF" + AT+ESIMMAP=1   (stock string: two
+#                                                  spaces after USIM1)
+#   3: "USIM1 A ON,USIM0 A OFF"  + AT+ESIMMAP=2
+#   each then: AT+CFUN=0, sleep 1 && AT+CFUN=1, AT+CFUN=1
+# Any other value (or no /etc/config/sim) selects nothing, as in stock.
+# Default config shipped by the target base-files: /etc/config/sim
+# (section sim_switch, defaultsim 1). Every mipc_wan_cli call goes through
+# the 8 s probe() watchdog (verbatim pattern, as in mt6890-modem radio_on
+# and apn-wan-setup.sh): the CLI hangs forever when MIPC is down.
+# POSIX sh (busybox ash). MT6890_SIM_SYSFS is a test knob only.
+START=99
+STOP=01
+USE_PROCD=1
+
+SIM_SYSFS="${MT6890_SIM_SYSFS:-/sys/devices/platform/simcards/device}"
+
+probe() {
+  ( "$@" >/tmp/.g_out 2>&1 & gp=$!; sleep 8; kill $gp >/dev/null 2>&1
+    wait $gp >/dev/null 2>&1 )
+  out=$(cat /tmp/.g_out 2>/dev/null)
+}
+
+start_service() {
+	sim="$(uci -q get sim.sim_switch.defaultsim)"
+	if [ "$sim" = "1" ]; then
+		echo "USIM0 A ON,USIM1 A OFF" > "$SIM_SYSFS"
+		probe mipc_wan_cli --at_cmd AT+ESIMMAP=1
+		probe mipc_wan_cli --at_cmd AT+CFUN=0
+		sleep 1 && (probe mipc_wan_cli --at_cmd AT+CFUN=1)
+		probe mipc_wan_cli --at_cmd AT+CFUN=1
+	fi
+	if [ "$sim" = "2" ]; then
+		echo "USIM0 B ON,USIM1  A OFF" > "$SIM_SYSFS"
+		probe mipc_wan_cli --at_cmd AT+ESIMMAP=1
+		probe mipc_wan_cli --at_cmd AT+CFUN=0
+		sleep 1 && (probe mipc_wan_cli --at_cmd AT+CFUN=1)
+		probe mipc_wan_cli --at_cmd AT+CFUN=1
+	fi
+	if [ "$sim" = "3" ]; then
+		echo "USIM1 A ON,USIM0 A OFF" > "$SIM_SYSFS"
+		probe mipc_wan_cli --at_cmd AT+ESIMMAP=2
+		probe mipc_wan_cli --at_cmd AT+CFUN=0
+		sleep 1 && (probe mipc_wan_cli --at_cmd AT+CFUN=1)
+		probe mipc_wan_cli --at_cmd AT+CFUN=1
+	fi
+}

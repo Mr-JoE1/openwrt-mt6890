@@ -1,17 +1,18 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Boot-time cellular WAN bring-up (v3.1.1 item 2). All logic lives in
-# /lib/mt6890/apn-wan-setup.sh: retry until registered (~15 min budget),
-# data call, configure ifname/addr/route/DNS/firewall, exit 0.
+# Boot-time APN provisioning (v3.2.0 C1) = stock etc/init.d/mipc_wan.init.
+# All logic lives in /lib/mt6890/apn-wan-setup.sh: radio on, bounded SIM
+# wait (<= 300 s), --apn_provision_by_sim, write network.wan (proto
+# mtkmipc), ifup wan, exit 0. The data call is owned by the mtkmipc proto.
 # S99 = stock mipc_wan.init timing, after the S01 modem daemons
 # (mt6890-modem). procd one-shot instance (exit 0, no respawn) so the
-# long retry window runs in the background and never holds up boot.
+# SIM wait runs in the background and never holds up boot.
 # Re-run with `/etc/init.d/mt6890-apn restart`.
 
 START=99
 USE_PROCD=1
-DESCRIPTION="cellular WAN: wait for registration, data call, configure"
+DESCRIPTION="cellular WAN: APN provisioning from the SIM database"
 
 start_service() {
 	procd_open_instance apn

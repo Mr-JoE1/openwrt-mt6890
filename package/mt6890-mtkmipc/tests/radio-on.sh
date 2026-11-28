@@ -93,7 +93,12 @@ check "radio_on: verbatim 8 s probe watchdog" \
 check "radio_on: no unwatchdogged sleep 25" eval "! printf '%s' \"\$BODY\" | grep -qF 'sleep 25'"
 check "radio_on: every mipc_wan_cli call via probe" \
 	eval "[ \"\$(printf '%s' \"\$BODY\" | grep -c 'mipc_wan_cli')\" -eq \"\$(printf '%s' \"\$BODY\" | grep -c 'probe mipc_wan_cli')\" ]"
-$SH -c "
+# v3.2.0 A3: daemons are skipped unless installed -> fake payload bin dir
+mkdir -p "$T/usrbin"
+for b in nvram_daemon ccci_fsd ccci_mdinit ql_ril_service mipc_submonitor; do
+	printf '#!/bin/sh\n' > "$T/usrbin/$b"; chmod +x "$T/usrbin/$b"
+done
+PATH="$T/bin:$PATH" MT6890_MODEM_BINDIR="$T/usrbin" $SH -c "
 procd_open_instance() { echo \"open \$1\"; }
 procd_set_param() { echo \"param \$*\"; }
 procd_close_instance() { echo close; }

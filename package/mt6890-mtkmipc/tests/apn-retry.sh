@@ -1,18 +1,19 @@
 #!/bin/sh
-# Regression test (v3.1.1 item 2): apn-wan-setup.sh retry-until-registered
-# state machine. POSIX sh; no root, no network. Needs host `timeout`.
+# Regression test (v3.2.0 C1): apn-wan-setup.sh = stock mipc_wan.init role.
+# Boot provisioning only: radio on, bounded SIM wait, --apn_provision_by_sim,
+# write network.wan (proto mtkmipc) and hand over to netifd. It must never
+# dial, never set proto none, never touch ip/route/firewall, never re-run
+# ccci_mdinit. POSIX sh; no root, no network. Needs host `timeout`.
 #
-# Stubs on a private PATH:
-#   mipc_wan_cli  --show_register_status answers from MOCK_REG_SEQ (space
-#                 separated, one word per call, last word repeats; DOWN =
-#                 hang like the real CLI with MIPC down); --data_call_act
-#                 answers from MOCK_ACT_SEQ the same way (0 = success reply
-#                 in the live shape, other = {"result": N})
+# The modem is the shared tests/mock-mipc_wan_cli (MOCK_MIPC_SIM_SEQ,
+# MOCK_MIPC_PROV, MOCK_MIPC_HANG ...). Other stubs on a private PATH:
 #   sleep         logs its arg, sleeps MOCK_SLEEP_REAL real seconds (the 8 s
-#                 probe window and the 30 s poll stay fast)
-#   ip            logs argv; MOCK_IP_EEXIST=1 -> addr/route add fail EEXIST
-#   uci           logs argv; `show firewall` -> MOCK_FW_SHOW; `add` -> cfgNEW
-#   ccci_mdinit, logger, hexdump, $MT6890_INITD/{network,firewall}: record
+#                 probe window and the poll stay fast)
+#   uci           -q get answers from MOCK_UCI_PROTO/_AUTOCONF/_APN/_PLMN;
+#                 every other call is logged (leading -q dropped)
+#   ip, ccci_mdinit, $MT6890_INITD/{network,firewall}: log only (must stay
+#                 empty), reload_config + ifup: log to MOCK_INITD_LOG
+#   logger, hexdump: record / canned non-meta line
 # Note: the verbatim probe() writes /tmp/.g_out (device path) on the host too.
 #
 # Standalone: sh package/mt6890-mtkmipc/tests/apn-retry.sh
@@ -37,97 +38,55 @@ reap() {
 trap 'reap; rm -rf "$T"' EXIT INT TERM
 mkdir -p "$T/bin" "$T/initd"
 
-cat > "$T/bin/mipc_wan_cli" <<EOF
-#!/bin/sh
-echo "\$*" >> "\$MOCK_MIPC_LOG"
-pick() { # pick <seq> <counter file>
-	n=\$(cat "\$2" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "\$2"
-	i=0 w=
-	for x in \$1; do i=\$((i + 1)); w="\$x"; [ "\$i" -ge "\$n" ] && break; done
-	echo "\$w"
-}
-case "\$1" in
---show_register_status)
-	s=\$(pick "\${MOCK_REG_SEQ:-HOME}" "$T/reg.n")
-	if [ "\$s" = DOWN ]; then
-		echo "\$\$" >> "$HANG_PIDS"
-		exec "$REAL_SLEEP" 300
-	fi
-	echo "MIPC_NW_REGISTER_STATE_\$s" ;;
---data_call_act)
-	r=\$(pick "\${MOCK_ACT_SEQ:-0}" "$T/act.n")
-	if [ "\$r" = 0 ]; then
-		echo '{ "ifname": "ccmni1", "cid": 1, "v4_addr": "10.11.12.13", "v4_mask": 29, "v4_gw": "10.11.12.14", "v4_dns1": "192.0.2.53", "v4_dns2": "198.51.100.53", "result": 0 }'
-	else
-		echo "{ \"result\": \$r }"
-	fi ;;
---nw_radio_state_set) echo OK ;;
-*) echo "unexpected \$1" >&2; exit 1 ;;
-esac
-exit 0
-EOF
-cat > "$T/bin/sleep" <<EOF
+cp "$HERE/mock-mipc_wan_cli" "$T/bin/mipc_wan_cli"
+cat > "$T/bin/sleep" <<EOF2
 #!/bin/sh
 echo "\$*" >> "\$MOCK_SLEEP_LOG"
-exec "$REAL_SLEEP" "\${MOCK_SLEEP_REAL:-0.3}"
-EOF
-cat > "$T/bin/ip" <<'EOF'
-#!/bin/sh
-echo "$*" >> "$MOCK_IP_LOG"
-if [ -n "${MOCK_IP_EEXIST:-}" ] && [ "$2" = add ]; then
-	echo "RTNETLINK answers: File exists" >&2
-	exit 2
-fi
-exit 0
-EOF
-cat > "$T/bin/uci" <<'EOF'
+exec "$REAL_SLEEP" "\${MOCK_SLEEP_REAL:-0.2}"
+EOF2
+cat > "$T/bin/uci" <<'EOF2'
 #!/bin/sh
 [ "${1:-}" = -q ] && shift
-case "$1" in
-get)
+if [ "$1" = get ]; then
 	case "$2" in
+	network.wan) echo interface ;;
 	network.wan.proto) [ -n "${MOCK_UCI_PROTO:-}" ] && echo "$MOCK_UCI_PROTO" ;;
 	network.wan.auto_conf) [ -n "${MOCK_UCI_AUTOCONF:-}" ] && echo "$MOCK_UCI_AUTOCONF" ;;
+	network.wan.apn) [ -n "${MOCK_UCI_APN:-}" ] && echo "$MOCK_UCI_APN" ;;
+	network.wan.plmn) [ -n "${MOCK_UCI_PLMN:-}" ] && echo "$MOCK_UCI_PLMN" ;;
 	esac
-	exit 0 ;;
-show)
-	[ "$2" = firewall ] && printf '%s\n' "${MOCK_FW_SHOW:-}"
-	exit 0 ;;
-add)
-	echo "$*" >> "$MOCK_UCI_LOG"
-	echo "cfgnew$3"
-	exit 0 ;;
-esac
+	exit 0
+fi
 echo "$*" >> "$MOCK_UCI_LOG"
 exit 0
-EOF
-cat > "$T/bin/ccci_mdinit" <<'EOF'
-#!/bin/sh
-echo "$*" >> "$MOCK_MDINIT_LOG"
-exit 0
-EOF
-cat > "$T/bin/logger" <<'EOF'
+EOF2
+for s in ip ccci_mdinit; do
+	printf '#!/bin/sh\necho "%s $*" >> "$MOCK_FORBID_LOG"\nexit 0\n' "$s" > "$T/bin/$s"
+done
+for s in network firewall; do
+	printf '#!/bin/sh\necho "initd-%s $*" >> "$MOCK_FORBID_LOG"\nexit 0\n' "$s" > "$T/initd/$s"
+done
+for s in reload_config ifup; do
+	printf '#!/bin/sh\necho "%s $*" >> "$MOCK_INITD_LOG"\nexit 0\n' "$s" > "$T/bin/$s"
+done
+cat > "$T/bin/logger" <<'EOF2'
 #!/bin/sh
 echo "$*" >> "$MOCK_LOGGER_LOG"
 exit 0
-EOF
-cat > "$T/bin/hexdump" <<'EOF'
+EOF2
+cat > "$T/bin/hexdump" <<'EOF2'
 #!/bin/sh
 echo "0000000 0000 0000 0000 0000 0000 0000 0000 0000"
-EOF
-for s in network firewall; do
-	printf '#!/bin/sh\necho "%s $*" >> "$MOCK_INITD_LOG"\n' "$s" > "$T/initd/$s"
-done
+EOF2
 chmod +x "$T/bin/"* "$T/initd/"*
 printf 'config interface "loopback"\n' > "$T/network"
 
 export MOCK_MIPC_LOG="$T/argv.log" MOCK_LOGGER_LOG="$T/logger.log"
-export MOCK_SLEEP_LOG="$T/sleep.log" MOCK_IP_LOG="$T/ip.log"
-export MOCK_UCI_LOG="$T/uci.log" MOCK_MDINIT_LOG="$T/mdinit.log"
-export MOCK_INITD_LOG="$T/initd.log"
-FW_DEFAULT="firewall.cfg03dc81=zone
-firewall.cfg03dc81.name='wan'
-firewall.cfg03dc81.network='wan' 'wan6'"
+export MOCK_SLEEP_LOG="$T/sleep.log" MOCK_UCI_LOG="$T/uci.log"
+export MOCK_FORBID_LOG="$T/forbid.log" MOCK_INITD_LOG="$T/initd.log"
+export MOCK_MIPC_HANG_PIDS="$HANG_PIDS" MOCK_REAL_SLEEP="$REAL_SLEEP"
+export MOCK_MIPC_SIM_N="$T/sim.n"
+PROV_DU='{"apn":"du","auth_type":"0","user":"","password":"","protocol":"3","iaapn":"du.ia","iaprotocol":"2","roaming_protocol":"1","rattype":"0","plmn":"42403","mtu":"1430"}'
 
 PASS=0 FAIL=0
 ok()   { PASS=$((PASS + 1)); echo "[PASS] $*"; }
@@ -142,13 +101,13 @@ alive() {
 	return 1
 }
 reset() {
-	for f in "$MOCK_MIPC_LOG" "$MOCK_LOGGER_LOG" "$MOCK_SLEEP_LOG" "$MOCK_IP_LOG" \
-		"$MOCK_UCI_LOG" "$MOCK_MDINIT_LOG" "$MOCK_INITD_LOG" "$HANG_PIDS"; do
+	for f in "$MOCK_MIPC_LOG" "$MOCK_LOGGER_LOG" "$MOCK_SLEEP_LOG" "$MOCK_UCI_LOG" \
+		"$MOCK_FORBID_LOG" "$MOCK_INITD_LOG" "$HANG_PIDS"; do
 		: > "$f"
 	done
-	rm -f "$T/reg.n" "$T/act.n"
-	export MOCK_REG_SEQ=HOME MOCK_ACT_SEQ=0 MOCK_IP_EEXIST= MOCK_FW_SHOW="$FW_DEFAULT"
-	export MOCK_UCI_PROTO= MOCK_UCI_AUTOCONF=
+	rm -f "$MOCK_MIPC_SIM_N"
+	export MOCK_MIPC_SIM_SEQ= MOCK_MIPC_SIM= MOCK_MIPC_HANG= MOCK_MIPC_PROV="$PROV_DU"
+	export MOCK_UCI_PROTO=mtkmipc MOCK_UCI_AUTOCONF= MOCK_UCI_APN= MOCK_UCI_PLMN=
 }
 run_apn() { # bounded run; sets rc, el
 	t0=$(date +%s)
@@ -159,15 +118,20 @@ run_apn() { # bounded run; sets rc, el
 	rc=$?
 	el=$(( $(date +%s) - t0 ))
 }
+nocode() { grep -v '^[[:space:]]*#' "$APN"; }
 
-# --- A0. static checks: watchdog everywhere, scrub, procd one-shot ---
+# --- C0. static checks: watchdog everywhere, removed v3.1.1 paths, procd one-shot ---
 check "apn: verbatim 8 s probe watchdog" \
 	has "$APN" '( "$@" >/tmp/.g_out 2>&1 & gp=$!; sleep 8; kill $gp >/dev/null 2>&1'
 check "apn: every mipc_wan_cli call via probe" \
-	[ "$(grep -v '^[[:space:]]*#' "$APN" | grep -c 'mipc_wan_cli')" -eq \
-	  "$(grep -v '^[[:space:]]*#' "$APN" | grep -c 'probe mipc_wan_cli')" ]
+	[ "$(nocode | grep -c 'mipc_wan_cli')" -eq "$(nocode | grep -c 'probe mipc_wan_cli')" ]
 check "apn: no old 10 s mipc_wd watchdog" hasnt "$APN" "mipc_wd"
-check "apn: data call uses network-default apn \"0\"" has "$APN" '{"apn":"0","ip_type":3,"roaming_type":3,"auth_type":0,"username":"","password":"","bearer_bitmask":"0xfffdffff","mtu":1500,"mode":1}'
+check "apn: code never calls --data_call_act" eval "! nocode | grep -q -- '--data_call_act'"
+check "apn: code never polls --show_register_status" eval "! nocode | grep -q -- '--show_register_status'"
+check "apn: code never re-runs ccci_mdinit" eval "! nocode | grep -q ccci_mdinit"
+check "apn: code never sets proto none" eval "! nocode | grep -q \"proto='none'\""
+check "apn: code never edits firewall" eval "! nocode | grep -q firewall"
+check "apn: code never runs ip" eval "! nocode | grep -qE '(^|[[:space:];(])ip(_tol)? '"
 $SH -c "
 procd_open_instance() { echo \"open \$1\"; }
 procd_set_param() { echo \"param \$*\"; }
@@ -181,116 +145,108 @@ check "init: runs apn-wan-setup.sh" has "$T/procd" "param command /bin/sh /lib/m
 check "init: one-shot (exit 0)" has "$T/procd" "param exit 0"
 check "init: no respawn" hasnt "$T/procd" "respawn"
 
-# --- A1. not-registered x3 -> home -> result 0 -> configured ---
+# --- C1. SIM ready, new plmn: provision network.wan, hand over to netifd ---
 reset
-export MOCK_REG_SEQ="NOT_REGISTERED SEARCHING NOT_REGISTERED HOME"
 run_apn
 echo "  happy: rc=$rc elapsed=${el}s"
 check "happy: rc 0" [ "$rc" -eq 0 ]
-check "happy: 4 register polls" [ "$(cnt "$MOCK_MIPC_LOG" '--show_register_status')" -eq 4 ]
-check "happy: 1 data call" [ "$(cnt "$MOCK_MIPC_LOG" '--data_call_act')" -eq 1 ]
-check "happy: data call JSON (apn 0, one arg)" \
-	has "$MOCK_MIPC_LOG" '--data_call_act {"apn":"0","ip_type":3,"roaming_type":3,"auth_type":0,"username":"","password":"","bearer_bitmask":"0xfffdffff","mtu":1500,"mode":1}'
-check "happy: poll every 30 s (8 s probe + sleep 22)" [ "$(cnt "$MOCK_SLEEP_LOG" 22)" -eq 3 ]
-check "happy: ip link set ccmni1 up" has "$MOCK_IP_LOG" "link set ccmni1 up"
-check "happy: ip addr from reply (/29)" has "$MOCK_IP_LOG" "addr add 10.11.12.13/29 dev ccmni1"
-check "happy: default route via v4_gw" has "$MOCK_IP_LOG" "route add default via 10.11.12.14 dev ccmni1"
-check "happy: ifname parsed (not ccmni0)" hasnt "$MOCK_IP_LOG" "ccmni0"
-check "happy: link before addr before route" \
-	[ "$(cut -d' ' -f1 "$MOCK_IP_LOG" | tr '\n' ' ')" = "link addr route " ]
-check "happy: wan proto none" has "$MOCK_UCI_LOG" "set network.wan.proto=none"
-check "happy: wan device = ifname" has "$MOCK_UCI_LOG" "set network.wan.device=ccmni1"
-check "happy: dns1 on wan" has "$MOCK_UCI_LOG" "add_list network.wan.dns=192.0.2.53"
-check "happy: dns2 on wan" has "$MOCK_UCI_LOG" "add_list network.wan.dns=198.51.100.53"
+check "happy: radio on (stock check_sim)" has "$MOCK_MIPC_LOG" "--nw_radio_state_set | 1"
+check "happy: 1 SIM poll" [ "$(cnt "$MOCK_MIPC_LOG" '--show_sim_status')" -eq 1 ]
+check "happy: provisioned once" [ "$(cnt "$MOCK_MIPC_LOG" '--apn_provision_by_sim')" -eq 1 ]
+check "happy: order radio, sim, provision" \
+	[ "$(cut -d' ' -f1 "$MOCK_MIPC_LOG" | tr '\n' ' ')" = "--nw_radio_state_set --show_sim_status --apn_provision_by_sim " ]
+check "happy: never calls data_call_act" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
+check "happy: never polls register status" hasnt "$MOCK_MIPC_LOG" "--show_register_status"
+check "happy: never sets proto none" hasnt "$MOCK_UCI_LOG" "proto=none"
+check "happy: sets wan.proto mtkmipc" has "$MOCK_UCI_LOG" "set network.wan.proto=mtkmipc"
+check "happy: sets wan.apn from provisioning" has "$MOCK_UCI_LOG" "set network.wan.apn=du"
+check "happy: auth from auth_type" has "$MOCK_UCI_LOG" "set network.wan.auth=0"
+check "happy: iptype from protocol" has "$MOCK_UCI_LOG" "set network.wan.iptype=3"
+check "happy: iaapn" has "$MOCK_UCI_LOG" "set network.wan.iaapn=du.ia"
+check "happy: iaiptype from iaprotocol" has "$MOCK_UCI_LOG" "set network.wan.iaiptype=2"
+check "happy: roamingtype from roaming_protocol" has "$MOCK_UCI_LOG" "set network.wan.roamingtype=1"
+check "happy: rattype" has "$MOCK_UCI_LOG" "set network.wan.rattype=0"
+check "happy: plmn" has "$MOCK_UCI_LOG" "set network.wan.plmn=42403"
+check "happy: mtu" has "$MOCK_UCI_LOG" "set network.wan.mtu=1430"
+check "happy: empty user not written" hasnt "$MOCK_UCI_LOG" "network.wan.username"
+check "happy: empty password not written" hasnt "$MOCK_UCI_LOG" "network.wan.password"
 check "happy: commit network" has "$MOCK_UCI_LOG" "commit network"
-check "happy: ifname in existing wan zone" has "$MOCK_UCI_LOG" "add_list firewall.cfg03dc81.device=ccmni1"
-check "happy: wan zone masq" has "$MOCK_UCI_LOG" "set firewall.cfg03dc81.masq=1"
-check "happy: commit firewall" has "$MOCK_UCI_LOG" "commit firewall"
-check "happy: no new zone" hasnt "$MOCK_UCI_LOG" "add firewall zone"
-check "happy: network + firewall reloaded" \
-	[ "$(cat "$MOCK_INITD_LOG" | tr '\n' ' ')" = "network reload firewall reload " ]
-check "happy: no ccci_mdinit" [ ! -s "$MOCK_MDINIT_LOG" ]
-check "happy: logged WAN up" has "$MOCK_LOGGER_LOG" "WAN up after"
+check "happy: no firewall uci" hasnt "$MOCK_UCI_LOG" "firewall"
+check "happy: no device/dns/ifname writes" eval "! grep -qE 'network\.wan\.(device|dns|ifname)' '$MOCK_UCI_LOG'"
+check "happy: reload_config then ifup wan" \
+	[ "$(tr '\n' ' ' < "$MOCK_INITD_LOG")" = "reload_config  ifup wan " ]
+check "happy: no ip / ccci_mdinit / init.d network|firewall" [ ! -s "$MOCK_FORBID_LOG" ]
+check "happy: logged provision done" has "$MOCK_LOGGER_LOG" "APN provision done"
 
-# --- A2. 1316594 (no registered network) -> back to polling -> ok ---
+# --- C2. plmn unchanged (stock: [ "$plmn" = "$1" ] && return) ---
 reset
-export MOCK_REG_SEQ=HOME MOCK_ACT_SEQ="1316594 1316594 0"
+export MOCK_UCI_PLMN=42403
 run_apn
-check "noreg: rc 0" [ "$rc" -eq 0 ]
-check "noreg: 3 data calls" [ "$(cnt "$MOCK_MIPC_LOG" '--data_call_act')" -eq 3 ]
-check "noreg: re-polled register status each time" [ "$(cnt "$MOCK_MIPC_LOG" '--show_register_status')" -eq 3 ]
-check "noreg: logged 1316594" has "$MOCK_LOGGER_LOG" "no registered network (1316594)"
-check "noreg: configured at the end" has "$MOCK_IP_LOG" "addr add 10.11.12.13/29 dev ccmni1"
+check "plmn same: rc 0" [ "$rc" -eq 0 ]
+check "plmn same: provisioning asked" has "$MOCK_MIPC_LOG" "--apn_provision_by_sim"
+check "plmn same: skips when plmn unchanged (no uci write)" [ ! -s "$MOCK_UCI_LOG" ]
+check "plmn same: no ifup" [ ! -s "$MOCK_INITD_LOG" ]
+check "plmn same: never calls data_call_act" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
+check "plmn same: logged unchanged" has "$MOCK_LOGGER_LOG" "unchanged"
 
-# --- A3. EEXIST (ccmni auto-assigned the address) tolerated ---
+# --- C3. plmn changed (SIM swap): re-provisioned ---
 reset
-export MOCK_IP_EEXIST=1
+export MOCK_UCI_PLMN=42402
 run_apn
-check "eexist: rc 0" [ "$rc" -eq 0 ]
-check "eexist: route still attempted" has "$MOCK_IP_LOG" "route add default via 10.11.12.14 dev ccmni1"
-check "eexist: logged already present" has "$MOCK_LOGGER_LOG" "already present (ok)"
-check "eexist: logged WAN up" has "$MOCK_LOGGER_LOG" "WAN up after"
+check "plmn changed: wan.plmn rewritten" has "$MOCK_UCI_LOG" "set network.wan.plmn=42403"
+check "plmn changed: ifup wan" has "$MOCK_INITD_LOG" "ifup wan"
 
-# --- A4. no wan zone in firewall config -> zone + lan->wan forwarding ---
-reset
-export MOCK_FW_SHOW=
-run_apn
-check "nozone: rc 0" [ "$rc" -eq 0 ]
-check "nozone: zone created" has "$MOCK_UCI_LOG" "add firewall zone"
-check "nozone: zone named wan" has "$MOCK_UCI_LOG" "set firewall.cfgnewzone.name=wan"
-check "nozone: ifname in new zone" has "$MOCK_UCI_LOG" "add_list firewall.cfgnewzone.device=ccmni1"
-check "nozone: masq" has "$MOCK_UCI_LOG" "set firewall.cfgnewzone.masq=1"
-check "nozone: lan->wan forwarding" has "$MOCK_UCI_LOG" "set firewall.cfgnewforwarding.dest=wan"
+# --- C4. provisioning returns no APN: log + exit 0, nothing written ---
+for prov in '{}' '{"apn":"","plmn":"42403"}'; do
+	reset
+	export MOCK_MIPC_PROV="$prov"
+	run_apn
+	check "no apn $prov: rc 0" [ "$rc" -eq 0 ]
+	check "no apn $prov: no uci write" [ ! -s "$MOCK_UCI_LOG" ]
+	check "no apn $prov: no ifup" [ ! -s "$MOCK_INITD_LOG" ]
+	check "no apn $prov: logged" has "$MOCK_LOGGER_LOG" "no APN from provisioning"
+done
 
-# --- A5. MD down for the whole budget: ccci_mdinit cap 3, exit 0 at ~15 min ---
+# --- C5. SIM not ready at first: bounded wait, then provision once ---
 reset
-export MOCK_REG_SEQ=DOWN
+export MOCK_MIPC_SIM_SEQ="MIPC_SIM_STATUS_NOT_INSERT MIPC_SIM_STATUS_BUSY MIPC_SIM_STATUS_COMPLETE_READY"
 run_apn
-echo "  md-down: rc=$rc elapsed=${el}s"
-check "md down: rc 0 (not killed by outer timeout)" [ "$rc" -eq 0 ]
-check "md down: ccci_mdinit re-run exactly 3x" [ "$(cnt "$MOCK_MDINIT_LOG" 0)" -eq 3 ]
-check "md down: 30 polls in the 900 s budget" [ "$(cnt "$MOCK_MIPC_LOG" '--show_register_status')" -eq 30 ]
-check "md down: no data call" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
-check "md down: no ip config" [ ! -s "$MOCK_IP_LOG" ]
-check "md down: logged give-up" has "$MOCK_LOGGER_LOG" "no WAN after 900s"
-check "md down: hung CLIs killed" eval "! alive"
+check "sim wait: rc 0" [ "$rc" -eq 0 ]
+check "sim wait: 3 SIM polls" [ "$(cnt "$MOCK_MIPC_LOG" '--show_sim_status')" -eq 3 ]
+check "sim wait: poll every 10 s (8 s probe + sleep 2)" [ "$(grep -cx 2 "$MOCK_SLEEP_LOG")" -eq 2 ]
+check "sim wait: provisioned once after ready" [ "$(cnt "$MOCK_MIPC_LOG" '--apn_provision_by_sim')" -eq 1 ]
+check "sim wait: apn set" has "$MOCK_UCI_LOG" "set network.wan.apn=du"
 
-# --- A6. MD down twice, back after re-trigger: radio on, then registers ---
+# --- C6. SIM never ready: 300 s budget / 10 s = 30 polls, provision once, exit 0 ---
 reset
-export MOCK_REG_SEQ="DOWN DOWN SEARCHING HOME"
+export MOCK_MIPC_SIM=MIPC_SIM_STATUS_BUSY MOCK_MIPC_PROV='{}'
 run_apn
-check "md recover: rc 0" [ "$rc" -eq 0 ]
-check "md recover: ccci_mdinit 2x" [ "$(cnt "$MOCK_MDINIT_LOG" 0)" -eq 2 ]
-check "md recover: radio set 1 after MD back" has "$MOCK_MIPC_LOG" "--nw_radio_state_set 1"
-check "md recover: configured" has "$MOCK_IP_LOG" "addr add 10.11.12.13/29 dev ccmni1"
-check "md recover: hung CLIs killed" eval "! alive"
+echo "  sim never: rc=$rc elapsed=${el}s"
+check "sim never: rc 0" [ "$rc" -eq 0 ]
+check "sim never: 30 polls in the 300 s budget" [ "$(cnt "$MOCK_MIPC_LOG" '--show_sim_status')" -eq 30 ]
+check "sim never: provisioned exactly once" [ "$(cnt "$MOCK_MIPC_LOG" '--apn_provision_by_sim')" -eq 1 ]
+check "sim never: logged budget" has "$MOCK_LOGGER_LOG" "SIM not ready after 300s"
+check "sim never: no data call" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
 
-# --- A7. never registers: timeout path exits 0, no data call ---
+# --- C7. MIPC down (CLI hangs): watchdog kills it, bounded, exit 0 ---
 reset
-export MOCK_REG_SEQ=SEARCHING
+export MOCK_MIPC_HANG=1 MT6890_APN_BUDGET=30
 run_apn
-echo "  never-reg: rc=$rc elapsed=${el}s"
-check "never reg: rc 0" [ "$rc" -eq 0 ]
-check "never reg: 30 polls (~15 min)" [ "$(cnt "$MOCK_MIPC_LOG" '--show_register_status')" -eq 30 ]
-check "never reg: no data call" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
-check "never reg: no ccci_mdinit (MD answers)" [ ! -s "$MOCK_MDINIT_LOG" ]
-check "never reg: no uci writes" [ ! -s "$MOCK_UCI_LOG" ]
-check "never reg: logged give-up" has "$MOCK_LOGGER_LOG" "no WAN after 900s"
+echo "  mipc down: rc=$rc elapsed=${el}s"
+unset MT6890_APN_BUDGET
+check "mipc down: rc 0 (not killed by outer timeout)" [ "$rc" -eq 0 ]
+check "mipc down: 3 SIM polls in a 30 s budget" [ "$(cnt "$MOCK_MIPC_LOG" '--show_sim_status')" -eq 3 ]
+check "mipc down: no uci write" [ ! -s "$MOCK_UCI_LOG" ]
+check "mipc down: no ccci_mdinit re-run" [ ! -s "$MOCK_FORBID_LOG" ]
+check "mipc down: hung CLIs killed" eval "! alive"
 
-# --- A8. ROAMING accepted like HOME ---
-reset
-export MOCK_REG_SEQ=ROAMING
-run_apn
-check "roaming: data call placed" has "$MOCK_MIPC_LOG" "--data_call_act"
-check "roaming: configured" has "$MOCK_IP_LOG" "link set ccmni1 up"
-
-# --- A9. v3.1 mtkmipc wan section is replaced (not skipped) ---
-reset
-export MOCK_UCI_PROTO=mtkmipc
-run_apn
-check "v3.1 mtkmipc wan: rc 0" [ "$rc" -eq 0 ]
-check "v3.1 mtkmipc wan: replaced by proto none" has "$MOCK_UCI_LOG" "set network.wan.proto=none"
-check "v3.1 mtkmipc wan: old ifname dropped" has "$MOCK_UCI_LOG" "delete network.wan.ifname"
+# --- C8. v3.1 mtkmipc wan without APN is provisioned (not skipped); other protos too ---
+for p in mtkmipc none ''; do
+	reset
+	export MOCK_UCI_PROTO="$p"
+	run_apn
+	check "proto '$p' without apn: provisioned" has "$MOCK_UCI_LOG" "set network.wan.proto=mtkmipc"
+done
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

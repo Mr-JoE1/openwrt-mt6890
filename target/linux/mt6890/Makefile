@@ -32,11 +32,22 @@ include $(INCLUDE_DIR)/target.mk
 # Stock kernel lacks NF_TABLES, CFG80211, NAMESPACES, SECCOMP, NET_DSA
 # (evidence/kernel.config:995,1365,145,419,1203) -> fw3 + iptables-legacy,
 # swconfig, no ujail/seccomp, no nl80211 wifi stack, no mainline mt7915e.
+# iptables-legacy / ip6tables-legacy are only PROVIDES aliases of the
+# concrete packages iptables-zz-legacy / ip6tables-zz-legacy (v3.1.1 image:
+# "iptables: not found" on the device); name the concrete ones.
+# v3.2.0 E3: the tracked tree states the full image contents (LuCI stack,
+# our device packages, vendor payload) - previously only .config knew.
 DEFAULT_PACKAGES += \
-	firewall iptables-legacy ip6tables-legacy swconfig \
+	firewall iptables-zz-legacy ip6tables-zz-legacy swconfig \
 	-firewall4 -nftables -kmod-nft-offload \
 	-procd-ujail -procd-seccomp \
-	-wpad-basic-mbedtls -iw -kmod-mt7915e
+	-wpad-basic-mbedtls -iw -kmod-mt7915e \
+	luci luci-light luci-base luci-mod-admin-full luci-mod-network \
+	luci-mod-status luci-mod-system luci-app-firewall \
+	luci-app-package-manager luci-proto-ppp luci-theme-bootstrap \
+	luci-theme-argon mt6890-luci-footer mt6890-mtkmipc mt6890-mtkwifi \
+	mt6890-sysupgrade vendor-kernel-4.19.205 vendor-modem-stack \
+	vendor-mtwifi-fw vendor-compat-libs
 
 # ---------------------------------------------------------------------------
 # No-op kernel experiment (PORTING-ANALYSIS.md §6.2 step 1).

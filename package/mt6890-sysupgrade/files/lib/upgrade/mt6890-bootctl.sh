@@ -32,6 +32,10 @@ MT6890_DRYRUN="${MT6890_DRYRUN:-0}"
 # is suppressed, so the preloader tries fallback stays live until a human
 # runs 'mt6890-bootctl confirm'. Lives in the rootfs overlay.
 MT6890_ARMED_FLAG="${MT6890_ARMED_FLAG:-/etc/mt6890-armed}"
+# Port version stamp (v3.2.0 D4), shipped by the target base-files as
+# /etc/mt6890_release ("MT6890_PORT_VERSION=v3.2.0"); mt6890-bootctl status
+# and the LuCI footer credit read it.
+MT6890_RELEASE="${MT6890_RELEASE:-/etc/mt6890_release}"
 
 MT6890_BC_OFF=2048
 MT6890_BC_STRIDE=262144
@@ -128,26 +132,53 @@ mt6890_slot_active() { # [record]
 	fi
 }
 
-# slot the running kernel was booted from: cmdline ubi.mtd=<num|name>
-mt6890_slot_booted() {
-	local arg v name=""
+# raw value of the (last) ubi.mtd= on the kernel cmdline, without the
+# ",<vid hdr offset>" suffix; rc 1 if there is none
+mt6890_cmdline_mtd() {
+	local arg v=""
 	[ -r "$MT6890_CMDLINE" ] || return 1
 	for arg in $(cat "$MT6890_CMDLINE"); do
 		case "$arg" in
-		ubi.mtd=*)
-			v="${arg#ubi.mtd=}"; v="${v%%,*}"
-			case "$v" in
-			*[!0-9]*) name="$v" ;;
-			*) name="$(mt6890_mtd_name "$v")" ;;
-			esac
-			;;
+		ubi.mtd=*) v="${arg#ubi.mtd=}"; v="${v%%,*}" ;;
 		esac
 	done
-	case "$name" in
+	[ -n "$v" ] && echo "$v"
+}
+
+# /proc/mtd line of <num|name>; rc 1 if there is none
+mt6890_mtd_line() {
+	[ -r "$MT6890_PROC_MTD" ] || return 1
+	case "$1" in
+	*[!0-9]*) grep -F -- "\"$1\"" "$MT6890_PROC_MTD" | grep "^mtd[0-9]*: " | head -n1 | grep . ;;
+	*) grep "^mtd$1: " "$MT6890_PROC_MTD" | head -n1 | grep . ;;
+	esac
+}
+
+# partition name the cmdline ubi.mtd= resolves to in /proc/mtd (number via
+# its mtdN line, name only if /proc/mtd has it); rc 1 if unresolvable
+mt6890_cmdline_part() {
+	local v
+	v="$(mt6890_cmdline_mtd)" || return 1
+	case "$v" in
+	*[!0-9]*) mt6890_mtd_num "$v" >/dev/null && echo "$v" ;;
+	*) mt6890_mtd_name "$v" ;;
+	esac
+}
+
+# slot the running kernel was booted from: cmdline ubi.mtd=<num|name>
+# resolving to rootfs_a|rootfs_b in /proc/mtd - the ONLY proof of the
+# running slot (misc says what boots next, not what is running)
+mt6890_slot_booted() {
+	case "$(mt6890_cmdline_part)" in
 	rootfs_a) echo a ;;
 	rootfs_b) echo b ;;
 	*) return 1 ;;
 	esac
+}
+
+# port version from the release stamp (v3.2.0 D4); rc 1 if there is none
+mt6890_port_version() {
+	sed -n "s/^MT6890_PORT_VERSION=//p" "$MT6890_RELEASE" 2>/dev/null | head -n1 | grep .
 }
 
 # --- record write ---------------------------------------------------------

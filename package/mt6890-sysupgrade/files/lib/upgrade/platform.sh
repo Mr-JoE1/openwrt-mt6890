@@ -140,23 +140,29 @@ platform_check_image() {
 
 # ---------------------------------------------------------------------------
 # Decide current/target slot and record intent for do_upgrade.
+# v3.2.0 D2: the running slot must be PROVEN from /proc/cmdline ubi.mtd=
+# resolving to rootfs_a|rootfs_b in /proc/mtd; otherwise REFUSE. There is no
+# misc fallback: misc names the next-boot slot, which differs from the
+# running one after a fallback or a pending switch (2026-11-28: a misc guess
+# ended with the device still booting slot b with old content).
 mt6890_select() { # -> prints "current target source"
-	local booted active rec
-	booted="$(mt6890_slot_booted)" || booted=""
+	local booted active rec raw line
+	raw="$(mt6890_cmdline_mtd)" || raw=""
+	if [ -z "$raw" ]; then
+		mt6890_log "select: REFUSED - no ubi.mtd= in $MT6890_CMDLINE ($(cat "$MT6890_CMDLINE" 2>/dev/null)); running slot not provable"
+		return 1
+	fi
+	line="$(mt6890_mtd_line "$raw")" || line=""
+	mt6890_log "select: cmdline ubi.mtd=$raw -> /proc/mtd: ${line:-<no such mtd>}"
+	booted="$(mt6890_slot_booted)" || {
+		mt6890_log "select: REFUSED - ubi.mtd=$raw does not resolve to rootfs_a|rootfs_b in $MT6890_PROC_MTD; running slot not provable"
+		return 1
+	}
 	rec="$(mt6890_bc_get)" || return 1
 	active="$(mt6890_slot_active "$rec")" || active=""
-	if [ -n "$booted" ]; then
-		[ -n "$active" ] && [ "$active" != "$booted" ] && \
-			mt6890_log "WARNING: misc selects slot $active but running from $booted (pending switch or fallback) - target = other of RUNNING slot"
-		echo "$booted $(mt6890_slot_other "$booted") cmdline"
-		return 0
-	fi
-	if [ -n "$active" ]; then
-		echo "$active $(mt6890_slot_other "$active") misc"
-		return 0
-	fi
-	mt6890_log "cannot determine current slot (no ubi.mtd=rootfs_a|b on cmdline, misc priorities equal)"
-	return 1
+	[ -n "$active" ] && [ "$active" != "$booted" ] && \
+		mt6890_log "WARNING: misc selects slot $active but running from $booted (pending switch or fallback) - target = other of RUNNING slot"
+	echo "$booted $(mt6890_slot_other "$booted") cmdline"
 }
 
 platform_pre_upgrade() {
@@ -249,7 +255,9 @@ platform_do_upgrade() {
 	fi
 	# re-check everything before the first write
 	[ "$(mt6890_mtd_num "$part")" = "$num" ] || { mt6890_log "do_upgrade: $part is no longer mtd$num - REFUSED"; return 1; }
-	[ "$(mt6890_slot_booted)" = "$tgt" ] && { mt6890_log "do_upgrade: target $part is the running root - REFUSED"; return 1; }
+	a="$(mt6890_slot_booted)" || { mt6890_log "do_upgrade: running slot not provable from cmdline - REFUSED, nothing written"; return 1; }
+	[ "$a" = "$tgt" ] && { mt6890_log "do_upgrade: target $part is the running root - REFUSED"; return 1; }
+	[ "$a" = "$(mt6890_intent_get current)" ] || { mt6890_log "do_upgrade: running slot $a differs from pre_upgrade - REFUSED"; return 1; }
 	mt6890_bc_get >/dev/null || { mt6890_log "do_upgrade: misc record unusable - REFUSED, nothing written"; return 1; }
 	if ! mt6890_dryrun; then
 		ddn="$(mt6890_ddnand)" || { mt6890_log "do_upgrade: dd-nand missing (cannot switch slot) - REFUSED, nothing written"; return 1; }

@@ -44,6 +44,14 @@ cp "$HERE/mock-mipc_wan_cli" "$T/bin/mipc_wan_cli"
 chmod +x "$T/bin/mipc_wan_cli"
 cat > "$T/bin/ubus" <<'EOF'
 #!/bin/sh
+# `call service list`: procd service table (mtk_netagent present unless
+# MOCK_UBUS_NETAGENT=0); anything else: record the last arg (notify payload)
+if [ "$*" = "call service list" ]; then
+	echo "service list" >> "${MOCK_UBUS_CALLS:-/dev/null}"
+	[ "${MOCK_UBUS_NETAGENT:-1}" = 0 ] && { echo '{ "network": { } }'; exit 0; }
+	echo '{ "mtk_netagent": { "instances": { "mtk_netagent": { "running": true } } } }'
+	exit 0
+fi
 for a in "$@"; do last="$a"; done
 echo "$last" >> "$MOCK_UBUS_LOG"
 EOF
@@ -53,10 +61,29 @@ echo "$*" >> "${MOCK_LOGGER_LOG:-/dev/null}"
 exit 0
 EOF
 chmod +x "$T/bin/ubus" "$T/bin/logger"
+# ip stub: `ip link show <if> up` prints a link line unless MOCK_IP_LINK=down
+cat > "$T/bin/ip" <<'EOF'
+#!/bin/sh
+echo "$*" >> "${MOCK_IP_LOG:-/dev/null}"
+if [ "$1 $2" = "link show" ]; then
+	[ "${MOCK_IP_LINK:-up}" = down ] && exit 0
+	echo "9: $3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN"
+fi
+exit 0
+EOF
+chmod +x "$T/bin/ip"
+# uci stub: record every call (proto writes firewall mtu_fix)
+cat > "$T/bin/uci" <<'EOF'
+#!/bin/sh
+echo "$*" >> "${MOCK_PROTO_UCI_LOG:-/dev/null}"
+exit 0
+EOF
+chmod +x "$T/bin/uci"
 
 export PATH="$T/bin:$TOP/staging_dir/host/bin:$PATH"
 export NETIFD_MAIN_DIR="$T/root/lib/netifd"
 export MTKMIPC_LOCK="$T/mtkmipc.lock" MTKMIPC_STATEDIR="$T/state"
+export MTKMIPC_IMEI_CACHE="$T/imei"
 export MOCK_MIPC_LOG="$T/argv.log" MOCK_UBUS_LOG="$T/ubus.log"
 export MOCK_LOGGER_LOG="$T/logger.log" MOCK_MIPC_HANG_PIDS
 export MTKMIPC_RETRY_SLEEP=0
