@@ -338,5 +338,58 @@ check "B6 hang non-dial: no data call" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
 export MOCK_MIPC_HANG=
 reset
 
+# --- B7. UCI rat_mode (v3.2.1 G5; stock encoding, sbin/firstboot:72-73) ---
+# rat_mode unset: no RAT call at all
+reset
+export MOCK_MIPC_RAT=21
+proto setup wan "$CFG"
+check "B7 unset: rc 0" [ "$rc" -eq 0 ]
+check "B7 unset: no --nw_get_rat" hasnt "$MOCK_MIPC_LOG" "--nw_get_rat"
+check "B7 unset: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+proto teardown wan '{}'
+# rat_mode=15, modem on 21: one set 15, before the dial
+reset
+export MOCK_MIPC_RAT=21
+proto setup wan '{"apn":"du","auto_conf":0,"sim":1,"rat_mode":15}'
+check "B7 15 vs 21: rc 0" [ "$rc" -eq 0 ]
+check "B7 15 vs 21: exactly one --nw_set_rat | 15" \
+	[ "$(grep -cF -- '--nw_set_rat | 15' "$MOCK_MIPC_LOG")" -eq 1 ]
+check "B7 15 vs 21: only one set call" [ "$(grep -cF -- '--nw_set_rat' "$MOCK_MIPC_LOG")" -eq 1 ]
+check "B7 15 vs 21: set before --data_call_act" before "$MOCK_MIPC_LOG" "--nw_set_rat" "--data_call_act"
+check "B7 15 vs 21: read before set" before "$MOCK_MIPC_LOG" "--nw_get_rat" "--nw_set_rat"
+check "B7 15 vs 21: logged" has "$MOCK_LOGGER_LOG" "-> rat_mode 15"
+proto teardown wan '{}'
+# rat_mode=15, modem already on 15: no set
+reset
+export MOCK_MIPC_RAT=15
+proto setup wan '{"apn":"du","auto_conf":0,"sim":1,"rat_mode":15}'
+check "B7 15 vs 15: rc 0" [ "$rc" -eq 0 ]
+check "B7 15 vs 15: read" has "$MOCK_MIPC_LOG" "--nw_get_rat | 0"
+check "B7 15 vs 15: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+proto teardown wan '{}'
+# text form of the wanted mode: no set; different text: set
+reset
+export MOCK_MIPC_RAT=3/4/5G
+proto setup wan '{"apn":"du","auto_conf":0,"sim":1,"rat_mode":21}'
+check "B7 21 vs 3/4/5G: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+proto teardown wan '{}'
+reset
+export MOCK_MIPC_RAT=3/4/5G
+proto setup wan '{"apn":"du","auto_conf":0,"sim":1,"rat_mode":19}'
+check "B7 19 vs 3/4/5G: one --nw_set_rat | 19" \
+	[ "$(grep -cF -- '--nw_set_rat | 19' "$MOCK_MIPC_LOG")" -eq 1 ]
+proto teardown wan '{}'
+# invalid rat_mode: ignored, no RAT call, still dials
+reset
+proto setup wan '{"apn":"du","auto_conf":0,"sim":1,"rat_mode":7}'
+check "B7 invalid 7: rc 0" [ "$rc" -eq 0 ]
+check "B7 invalid 7: no RAT call" hasnt "$MOCK_MIPC_LOG" "--nw_"'get_rat'
+check "B7 invalid 7: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+check "B7 invalid 7: logged" has "$MOCK_LOGGER_LOG" "invalid rat_mode"
+proto teardown wan '{}'
+export MOCK_MIPC_RAT=
+check "B7: rat_mode option declared" grep -qF 'proto_config_add_int rat_mode' "$PROTO"
+reset
+
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

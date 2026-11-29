@@ -64,7 +64,8 @@ check "D3: zz-legacy installs /usr/sbin/iptables via ALTERNATIVES" \
 REL="$TOP/target/linux/mt6890/base-files/etc/mt6890_release"
 FOOT="$TOP/package/mt6890-luci-footer/files/usr/share/ucode/template/themes/bootstrap/footer.ut"
 check "D4: /etc/mt6890_release shipped" [ -f "$REL" ]
-check "D4: stamp says MT6890_PORT_VERSION=v3.2.0" grep -qx 'MT6890_PORT_VERSION=v3.2.0' "$REL"
+check "D4: stamp says MT6890_PORT_VERSION=v3.2.2 (v3.2.2 bump)" \
+	grep -qx 'MT6890_PORT_VERSION=v3.2.2' "$REL"
 check "D4: footer imports readfile from fs (ucode)" has "$FOOT" "import { readfile } from 'fs'"
 check "D4: footer reads /etc/mt6890_release" has "$FOOT" "readfile('/etc/mt6890_release')"
 check "D4: footer matches MT6890_PORT_VERSION= from the stamp" has "$FOOT" 'MT6890_PORT_VERSION=(\S+)'
@@ -154,6 +155,87 @@ uci commit luci" ]
 	rm -rf "$E2T"
 fi
 
+# --- G1 (v3.2.1): hostname default Mr-JoE1-DWR2000M, guarded ---
+# Stock shipped hostname 'MobileRouter' (evidence/uci-full.txt:
+# system.@system[0].hostname='MobileRouter'); v3.2.0 set the same name
+# unconditionally. v3.2.1: default Mr-JoE1-DWR2000M (owner credit) but ONLY
+# while the hostname is still a default (empty/OpenWrt/MobileRouter) - a
+# name restored from a kept config (sysupgrade) is never clobbered.
+# Behavioural: run 90-mt6890-defaults with board_name predefined (the
+# script sources /lib/functions.sh only when board_name is undefined) and a
+# recording uci stub; MOCK_G1_HOSTNAME feeds `uci -q get ...hostname`.
+G1UD="$TOP/target/linux/mt6890/base-files/etc/uci-defaults/90-mt6890-defaults"
+check "G1: 90-mt6890-defaults shipped" [ -f "$G1UD" ]
+check "G1: still sources /lib/functions.sh on the device" \
+	has "$G1UD" ". /lib/functions.sh"
+check "G1: no MobileRouter default left as a value" \
+	hasnt "$G1UD" "set system.@system[0].hostname='MobileRouter'"
+G1T="$(mktemp -d "${TMPDIR:-/tmp}/ti-g1.XXXXXX")" || bad "G1: mktemp failed"
+if [ -d "$G1T" ]; then
+	mkdir -p "$G1T/bin"
+	cat > "$G1T/bin/uci" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = -q ] && [ "$2" = get ]; then
+	case "$3" in
+	'system.@system[0].hostname') [ -n "${MOCK_G1_HOSTNAME:-}" ] && echo "$MOCK_G1_HOSTNAME" ;;
+	esac
+	exit 0
+fi
+if [ "${1:-}" = -q ] && [ "$2" = batch ]; then
+	while IFS= read -r line; do
+		[ -n "$line" ] && echo "uci $line" >> "$UCI_G1_LOG"
+	done
+	exit 0
+fi
+echo "uci $*" >> "$UCI_G1_LOG"
+exit 0
+EOF
+	chmod +x "$G1T/bin/uci"
+	UCI_G1_LOG="$G1T/uci.log"; export UCI_G1_LOG
+	g1_run() { # sets rc; UCI_G1_LOG holds the emitted batch lines
+		: > "$UCI_G1_LOG"
+		( PATH="$G1T/bin:$PATH"
+		  export MOCK_G1_HOSTNAME="${MOCK_G1_HOSTNAME:-}"
+		  board_name() { echo dlink,dwr-2000m-a3; }
+		  . "$G1UD" ) > "$G1T/out" 2> "$G1T/err"
+		rc=$?
+	}
+	g1_new() { # a default hostname is replaced
+		g1_run
+		check "G1: hostname '$1' -> rc 0" [ "$rc" -eq 0 ]
+		check "G1: hostname '$1' -> Mr-JoE1-DWR2000M set" \
+			has "$UCI_G1_LOG" "set system.@system[0].hostname='Mr-JoE1-DWR2000M'"
+	}
+	g1_keep() { # a user hostname is kept
+		g1_run
+		check "G1: hostname '$1' kept -> rc 0" [ "$rc" -eq 0 ]
+		check "G1: hostname '$1' kept (no write)" \
+			hasnt "$UCI_G1_LOG" "system.@system[0].hostname"
+	}
+	for h in "" OpenWrt MobileRouter; do
+		MOCK_G1_HOSTNAME="$h" g1_new "$h"
+	done
+	MOCK_G1_HOSTNAME="my-router" g1_keep "my-router"
+	# zone defaults still applied in both branches (stock ground truth)
+	MOCK_G1_HOSTNAME=""
+	g1_run
+	check "G1: zonename Asia/Dubai (stock)" has "$UCI_G1_LOG" "set system.@system[0].zonename='Asia/Dubai'"
+	check "G1: timezone '<+04>-4' (stock)" has "$UCI_G1_LOG" "set system.@system[0].timezone='<+04>-4'"
+	check "G1: commit system" has "$UCI_G1_LOG" "commit system"
+	MOCK_G1_HOSTNAME="my-router"
+	g1_run
+	check "G1: zone defaults also on a kept hostname" \
+		has "$UCI_G1_LOG" "set system.@system[0].zonename='Asia/Dubai'"
+	# other board: nothing written
+	: > "$UCI_G1_LOG"
+	( PATH="$G1T/bin:$PATH"
+	  board_name() { echo mediatek,other-board; }
+	  . "$G1UD" ) > "$G1T/out" 2>&1
+	check "G1: other board: no uci write" [ ! -s "$UCI_G1_LOG" ]
+	check "G1: 90-mt6890-defaults is POSIX sh" sh -n "$G1UD"
+	rm -rf "$G1T"
+fi
+
 # --- E3: tracked DEFAULT_PACKAGES = full v3.2.0 image contents ---
 e3_pkg_dir() { # e3_pkg_dir <name> -> first existing package dir (stdout)
 	for d in "$TOP/package/$1" "$TOP/package/vendor/$1" \
@@ -192,7 +274,7 @@ done
 # No host ucode binary exists (the staging_dir one is aarch64-only; no
 # build allowed), so the exact idiom text is extracted from each template
 # and executed by a faithful POSIX re-implementation of its control flow
-# against a stub readfile: (a) stamp content -> "port v3.2.0",
+# against a stub readfile: (a) stamp content -> "port v3.2.1",
 # (b) null -> "port", (c) throws -> "port" (pre-E4 idiom: render aborts).
 E4T="$(mktemp -d "${TMPDIR:-/tmp}/ti-e4.XXXXXX")" || bad "E4: mktemp failed"
 if [ -d "$E4T" ]; then
@@ -278,8 +360,8 @@ if [ -d "$E4T" ]; then
 	for f in "$FOOT" "$AFOOT"; do
 		case "$f" in *bootstrap*) n=bootstrap ;; *) n=argon ;; esac
 		r="$(e4_render "$f" a)"
-		check "E4: $n: renders 'port v3.2.0' when the stamp exists" \
-			[ "$r" = "port v3.2.0" ]
+		check "E4: $n: renders 'port v3.2.2' when the stamp exists" \
+			[ "$r" = "port v3.2.2" ]
 		r="$(e4_render "$f" b)"
 		check "E4: $n: renders 'port' when readfile returns null" [ "$r" = "port" ]
 		r="$(e4_render "$f" c)"
@@ -364,6 +446,442 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
 	echo "E5: sha256sum unavailable, upstream-identity check skipped"
 fi
+
+# --- G3: HTTPS - px5g shipped so uhttpd generates its cert at first start ---
+# NOT IN STOCK (stock serves http only). uhttpd.init generates
+# /etc/uhttpd.{crt,key} only if /usr/sbin/px5g exists; .config selects
+# libustream-mbedtls, so the matching variant is px5g-mbedtls (PROVIDES px5g).
+check "G3: DEFAULT_PACKAGES selects px5g-mbedtls" \
+	[ -n "$(printf '%s\n' $dp | grep -x -- px5g-mbedtls)" ]
+check "G3: px5g-mbedtls is a real package directory" \
+	[ -f "$TOP/package/utils/px5g-mbedtls/Makefile" ]
+G3UD="$TOP/package/mt6890-luci-footer/files/etc/uci-defaults/95-mt6890-uhttpd-https"
+check "G3: 95-mt6890-uhttpd-https shipped" [ -f "$G3UD" ]
+check "G3: uci-default is POSIX sh" sh -n "$G3UD"
+check "G3: uci-default sets cert file path" has "$G3UD" "uhttpd.main.cert='/etc/uhttpd.crt'"
+check "G3: uci-default sets key file path" has "$G3UD" "uhttpd.main.key='/etc/uhttpd.key'"
+check "G3: luci-footer Makefile installs the 95 uci-default" \
+	grep -q '95-mt6890-uhttpd-https' "$FMK"
+G3T="$(mktemp -d "${TMPDIR:-/tmp}/ti-g3.XXXXXX")" || bad "G3: mktemp failed"
+if [ -d "$G3T" ]; then
+	# run the script against a sandbox: rewrite /etc/ paths, stub uci
+	mkdir -p "$G3T/bin" "$G3T/etc/uhttpd.crt"
+	printf '#!/bin/sh\necho "uci $*" >> "%s/uci.log"\n' "$G3T" > "$G3T/bin/uci"
+	chmod +x "$G3T/bin/uci"
+	sed "s#/etc/uhttpd#$G3T/etc/uhttpd#g" "$G3UD" > "$G3T/run.sh"
+	# the sed also rewrote the uci value strings; the log check uses the tail
+	PATH="$G3T/bin:$PATH" sh "$G3T/run.sh"
+	check "G3: stray directory at uhttpd.crt removed" [ ! -d "$G3T/etc/uhttpd.crt" ]
+	check "G3: uci commit uhttpd issued" grep -q 'uci -q commit uhttpd' "$G3T/uci.log"
+	rm -rf "$G3T"
+fi
+
+# --- G4: branded banner + login status (NOT IN STOCK) ---
+# /etc/profile cats /etc/banner, sources /etc/profile.d/*.sh and prints the
+# no-root-password warning itself, so the banner file stays static and the
+# warning is untouched.
+G4B="$TOP/target/linux/mt6890/base-files/etc/banner"
+G4S="$TOP/target/linux/mt6890/base-files/etc/profile.d/20-mt6890-status.sh"
+check "G4: banner exists" [ -f "$G4B" ]
+check "G4: banner is pure ASCII" eval "! LC_ALL=C grep -qP '[^\\x00-\\x7F]' '$G4B'"
+check "G4: banner credits Mr-JoE1" has "$G4B" "Mr-JoE1"
+check "G4: banner has the github URL" has "$G4B" "https://github.com/Mr-JoE1/openwrt-mt6890"
+check "G4: banner width <= 70 cols" eval "! awk 'length(\$0) > 70 { f = 1 } END { exit !f }' '$G4B'"
+check "G4: banner has no placeholders" eval "! grep -q '%[A-Za-z]' '$G4B'"
+check "G4: status script shipped" [ -f "$G4S" ]
+check "G4: status script is POSIX sh" sh -n "$G4S"
+check "G4: status script has no set -e" hasnt "$G4S" "set -e"
+check "G4: stock profile still emits the root-password warning" \
+	grep -q 'no root password defined' "$TOP/package/base-files/files/etc/profile"
+G4T="$(mktemp -d "${TMPDIR:-/tmp}/ti-g4.XXXXXX")" || bad "G4: mktemp failed"
+if [ -d "$G4T" ]; then
+	M="$G4T/mock"; E="$G4T/etc"; mkdir -p "$M" "$E"
+	printf "MT6890_PORT_VERSION=v9.9.9\n" > "$E/mt6890_release"
+	printf "DISTRIB_RELEASE='24.10.9'\nDISTRIB_REVISION='r12345-abc'\n" > "$E/openwrt_release"
+	printf '#!/bin/sh\necho "booted=B"\necho "active=A"\n' > "$M/mt6890-bootctl"
+	printf '#!/bin/sh\necho "$*" >> "%s/mipc.log"\nexec sleep 20\n' "$G4T" > "$M/mipc_wan_cli"
+	cat > "$M/ubus" <<'UBUS'
+#!/bin/sh
+echo '{ "up": true, "ipv4-address": [ { "mask": 30, "address": "10.20.30.40" } ], "ipv6-address": [ ] }'
+UBUS
+	cat > "$M/uci" <<'UCI'
+#!/bin/sh
+case "$*" in
+*network.lan.ipaddr*) echo 192.168.77.1 ;;
+*"show wireless"*) echo "wireless.default_radio0.ssid='SsidTwo'"; echo "wireless.default_radio1.ssid='SsidFive'" ;;
+esac
+UCI
+	chmod +x "$M"/*
+	# restricted PATH: only the basic utilities the script needs, no mocks
+	B="$G4T/basic"; mkdir -p "$B"
+	for t in sh sed grep tr date uname cat rm sleep kill printf head mktemp; do
+		p="$(command -v "$t" 2>/dev/null)"
+		case "$p" in /*) ln -sf "$p" "$B/$t" ;; esac
+	done
+	g4run() { # $1 = PATH, $2 = out file; prints elapsed seconds
+		t0="$(date +%s)"
+		PATH="$1" MT6890_STATUS_ETC="$E" MT6890_STATUS_CACHE="$G4T/cache" \
+			"$B/sh" -ic ". '$G4S'" </dev/null >"$2" 2>/dev/null
+		rc=$?
+		echo "$(( $(date +%s) - t0 ))" > "$G4T/elapsed"; return $rc
+	}
+	g4run "$M:$B" "$G4T/out1"; rc=$?
+	check "G4: mocked run exits 0" [ "$rc" -eq 0 ]
+	check "G4: mocked run finishes within 10 s (8 s watchdog beats 20 s modem hang)" \
+		[ "$(cat "$G4T/elapsed")" -le 10 ]
+	for l in "Port:" "OpenWrt:" "Boot slot:" "Hostname:" "LAN IPv4:" "WAN IPv4:" "Wi-Fi:" "Cellular:"; do
+		check "G4: mocked output has label $l" has "$G4T/out1" "$l"
+	done
+	check "G4: port version printed" grep -q 'Port: *v9.9.9' "$G4T/out1"
+	check "G4: OpenWrt release+revision printed" grep -q 'OpenWrt: *24.10.9 (r12345-abc)' "$G4T/out1"
+	check "G4: boot slot from bootctl booted=" grep -q 'Boot slot: *B$' "$G4T/out1"
+	check "G4: LAN IPv4 from uci" grep -q 'LAN IPv4: *192.168.77.1$' "$G4T/out1"
+	check "G4: WAN IPv4 parsed from ubus (sed fallback, no jsonfilter)" grep -q 'WAN IPv4: *10.20.30.40$' "$G4T/out1"
+	check "G4: both SSIDs listed" grep -q 'Wi-Fi: *SsidTwo, SsidFive$' "$G4T/out1"
+	check "G4: timed-out modem degrades to n/a" grep -q 'Cellular: *n/a$' "$G4T/out1"
+	check "G4: exactly one mipc_wan_cli call" [ "$(wc -l < "$G4T/mipc.log")" -eq 1 ]
+	check "G4: mipc_wan_cli called with --show_register_status" has "$G4T/mipc.log" "--show_register_status"
+	# cache hit: fresh cache, fast, no new modem call
+	printf '%s\nHOME\n' "$(date +%s)" > "$G4T/cache"
+	g4run "$M:$B" "$G4T/out2"
+	check "G4: cache hit < 2 s" [ "$(cat "$G4T/elapsed")" -le 1 ]
+	check "G4: cache hit prints cached registration" grep -q 'Cellular: *HOME$' "$G4T/out2"
+	check "G4: cache hit makes no new modem call" [ "$(wc -l < "$G4T/mipc.log")" -eq 1 ]
+	# stale cache (> 60 s) is not used
+	printf '%s\nSTALE\n' "$(( $(date +%s) - 120 ))" > "$G4T/cache"
+	g4run "$M:$B" "$G4T/out3"
+	check "G4: stale cache ignored" hasnt "$G4T/out3" "STALE"
+	# working modem: registration text from the CLI is shown and cached
+	printf '#!/bin/sh\necho MIPC_NW_REGISTER_STATE_HOME\n' > "$M/mipc_wan_cli"
+	rm -f "$G4T/cache"
+	g4run "$M:$B" "$G4T/out4"
+	check "G4: registration state shown (prefix stripped)" grep -q 'Cellular: *HOME$' "$G4T/out4"
+	check "G4: registration cached" [ -s "$G4T/cache" ]
+	# tools missing: every field is n/a, exit 0
+	rm -f "$G4T/cache"; rm -rf "$E"; mkdir -p "$E"
+	g4run "$B" "$G4T/out5"; rc=$?
+	check "G4: tools missing exits 0" [ "$rc" -eq 0 ]
+	for l in "Port:" "OpenWrt:" "Boot slot:" "LAN IPv4:" "WAN IPv4:" "Wi-Fi:" "Cellular:"; do
+		check "G4: tools missing -> $l n/a" grep -q "$l *n/a\$" "$G4T/out5"
+	done
+	# non-interactive shell prints nothing
+	PATH="$M:$B" MT6890_STATUS_ETC="$E" "$B/sh" -c ". '$G4S'" </dev/null >"$G4T/out6" 2>&1
+	check "G4: non-interactive shell prints nothing" [ ! -s "$G4T/out6" ]
+	rm -rf "$G4T"
+fi
+
+# --- G7: luci-proto-mtkmipc (NOT IN STOCK: stock has its own web UI) ---
+# LuCI JS client-side protocol, modelled on feeds/luci/protocols/luci-proto-qmi.
+# Every exposed option must be one the proto declares (proto_config_add_*)
+# and none may be invented. pincode is declared by the proto but never read
+# (stock config parity only), so no PIN field: NOT IMPLEMENTED.
+G7D="$TOP/package/luci-proto-mtkmipc"
+G7J="$G7D/htdocs/luci-static/resources/protocol/mtkmipc.js"
+G7P="$TOP/package/mt6890-mtkmipc/files/lib/netifd/proto/mtkmipc.sh"
+check "G7: package dir exists" [ -d "$G7D" ]
+check "G7: Makefile exists" [ -f "$G7D/Makefile" ]
+check "G7: Makefile title" has "$G7D/Makefile" "LUCI_TITLE:=Support for MediaTek MIPC cellular WAN (DWR-2000M)"
+check "G7: Makefile depends on mt6890-mtkmipc" has "$G7D/Makefile" "LUCI_DEPENDS:=+mt6890-mtkmipc"
+check "G7: Makefile license Apache-2.0" has "$G7D/Makefile" "PKG_LICENSE:=Apache-2.0"
+check "G7: Makefile includes feeds/luci/luci.mk" \
+	grep -q '^include \$(TOPDIR)/feeds/luci/luci.mk' "$G7D/Makefile"
+check "G7: mtkmipc.js exists" [ -f "$G7J" ]
+# netifd/LuCI API: registerProtocol(name, ...) is the protocol name hook
+# (LuCI has no getProtocolName); the name must be the netifd proto name.
+check "G7: registers protocol 'mtkmipc'" has "$G7J" "network.registerProtocol('mtkmipc'"
+check "G7: getI18n label" has "$G7J" "_('MediaTek MIPC cellular')"
+check "G7: getPackageName mt6890-mtkmipc" has "$G7J" "return 'mt6890-mtkmipc';"
+# mtkmipc.sh declares no_device=1 -> floating + virtual like qmi.js
+check "G7: proto is no_device (js mirrors: floating)" has "$G7P" "no_device=1"
+check "G7: isFloating true (no_device proto)" \
+	[ -n "$(sed -n '/isFloating: function/,/},/p' "$G7J" | grep -F 'return true;')" ]
+g7_cfg="$(sed -n '/^proto_mtkmipc_init_config()/,/^}/p' "$G7P")"
+g7_opts="$(sed -n "s/.*s\.taboption('[a-z]*', *form\.[A-Za-z]*, *'\([a-z_]*\)'.*/\1/p" "$G7J")"
+check "G7: js exposes options" [ -n "$g7_opts" ]
+for o in auto_conf apn plmn iptype roamingtype auth username password rat_mode metric; do
+	check "G7: js exposes $o" [ -n "$(printf '%s\n' $g7_opts | grep -x -- "$o")" ]
+done
+for o in $g7_opts; do
+	# metric comes from proto_config_add_defaults (netifd-proto.sh)
+	if [ "$o" = metric ]; then
+		check "G7: option metric declared via proto_config_add_defaults" \
+			[ -n "$(printf '%s\n' "$g7_cfg" | grep -F proto_config_add_defaults)" ]
+	else
+		check "G7: option $o is in the proto_config_add block" \
+			[ -n "$(printf '%s\n' "$g7_cfg" | grep -E "proto_config_add_(string|int) $o\$")" ]
+	fi
+done
+check "G7: option names the proto reads (json_get_vars) include every exposed one" \
+	eval 'for o in $g7_opts; do grep -qw -- "$o" "$G7P" || exit 1; done'
+check "G7: no PIN field (pincode is not read by the proto: NOT IMPLEMENTED)" \
+	hasnt "$G7J" "pincode"
+check "G7: rat_mode values 21 19 15 3 + keep" \
+	eval "grep -q \"o.value('21'\" '$G7J' && grep -q \"o.value('19'\" '$G7J' && grep -q \"o.value('15'\" '$G7J' && grep -q \"o.value('3', _('4G only'))\" '$G7J' && grep -q \"o.value('', \" '$G7J'"
+check "G7: iptype values 1 2 3 (proto default 3)" \
+	eval "sed -n \"/'iptype'/,/o.depends/p\" '$G7J' | grep -q \"value('3'\" && sed -n \"/'iptype'/,/o.depends/p\" '$G7J' | grep -q \"value('1'\" && sed -n \"/'iptype'/,/o.depends/p\" '$G7J' | grep -q \"value('2'\""
+check "G7: password field masked" has "$G7J" "o.password = true;"
+check "G7: apn placeholder internet" has "$G7J" "o.placeholder = 'internet';"
+check "G7: plmn datatype 5-6 digits" has "$G7J" "and(uinteger,minlength(5),maxlength(6))"
+check "G7: DEFAULT_PACKAGES selects luci-proto-mtkmipc" \
+	[ -n "$(printf '%s\n' $dp | grep -x -- luci-proto-mtkmipc)" ]
+if command -v node >/dev/null 2>&1; then
+	# LuCI JS modules are function bodies (return at top level): wrap to parse
+	check "G7: mtkmipc.js parses (node)" \
+		node -e "var s=require('fs').readFileSync(process.argv[1],'utf8'); new Function(s)" "$G7J"
+else
+	ok "G7: node not on host, JS syntax check skipped"
+fi
+
+# --- G8: luci-app-mt6890 (Status > Cellular, rpcd shell plugin) ---
+G8D="$TOP/package/luci-app-mt6890"
+G8R="$G8D/root/usr/libexec/rpcd/luci.mt6890"
+G8A="$G8D/root/usr/share/rpcd/acl.d/luci-app-mt6890.json"
+G8M="$G8D/root/usr/share/luci/menu.d/luci-app-mt6890.json"
+G8J="$G8D/htdocs/luci-static/resources/view/mt6890/status.js"
+check "G8: Makefile exists" [ -f "$G8D/Makefile" ]
+check "G8: Makefile title" has "$G8D/Makefile" "LUCI_TITLE:=Cellular status for the DWR-2000M (MT6890)"
+check "G8: Makefile depends" has "$G8D/Makefile" "LUCI_DEPENDS:=+mt6890-mtkmipc +rpcd +jsonfilter"
+check "G8: Makefile includes luci.mk" has "$G8D/Makefile" 'include $(TOPDIR)/feeds/luci/luci.mk'
+check "G8: rpcd plugin exists + executable" [ -x "$G8R" ]
+check "G8: acl file exists" [ -f "$G8A" ]
+check "G8: menu file exists" [ -f "$G8M" ]
+check "G8: view js exists" [ -f "$G8J" ]
+check "G8: sh -n on the rpcd plugin" sh -n "$G8R"
+check "G8: plugin is POSIX sh" eval "head -n1 '$G8R' | grep -qx '#!/bin/sh'"
+check "G8: every mipc_wan_cli call goes through the watchdog helper" \
+	eval "[ \"\$(grep -c '^[[:space:]]*mipc_wan_cli ' '$G8R')\" = 1 ]"
+check "G8: DEFAULT_PACKAGES selects luci-app-mt6890 after luci-proto-mtkmipc" \
+	eval "printf '%s\n' \$dp | grep -x -A1 -- luci-proto-mtkmipc | grep -qx -- luci-app-mt6890"
+check "G8: js polls every 10 s" eval "grep -q 'poll.add' '$G8J' && grep -q '}, 10);' '$G8J'"
+check "G8: js uses L.resolveDefault(rpc.declare)" \
+	eval "grep -q 'rpc.declare' '$G8J' && grep -q 'L.resolveDefault' '$G8J' && grep -q \"object: 'luci.mt6890'\" '$G8J'"
+check "G8: js has Modem and Bearer sections" eval "grep -q \"_('Modem')\" '$G8J' && grep -q \"_('Bearer')\" '$G8J'"
+check "G8: menu path admin/status/cellular view mt6890/status" \
+	eval "grep -q '\"admin/status/cellular\"' '$G8M' && grep -q '\"path\": \"mt6890/status\"' '$G8M'"
+check "G8: acl grants luci.mt6890 status" \
+	eval "tr -d ' \n' < '$G8A' | grep -q '\"luci-app-mt6890\":{.*\"read\":{\"ubus\":{\"luci.mt6890\":\[\"status\"\]'"
+if command -v node >/dev/null 2>&1; then
+	check "G8: status.js parses (node)" \
+		node -e "var s=require('fs').readFileSync(process.argv[1],'utf8'); new Function(s)" "$G8J"
+fi
+if command -v python3 >/dev/null 2>&1; then
+	jv() { python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1"; }
+	check "G8: acl json parses" jv "$G8A"
+	check "G8: menu json parses" jv "$G8M"
+else
+	jv() { return 0; }
+	ok "G8: python3 not on host, json parse checks skipped"
+fi
+
+G8T="$(mktemp -d "${TMPDIR:-/tmp}/g8.XXXXXX")"
+mkdir -p "$G8T/bin"
+cat > "$G8T/bin/mipc_wan_cli" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$G8_LOG"
+[ -n "${G8_HANG:-}" ] && exec sleep 30
+case "$1" in
+--show_register_status) echo "Register status: MIPC_NW_REGISTER_STATE_HOME" ;;
+--show_sim_status) echo "MIPC_SIM_STATUS_COMPLETE_READY" ;;
+--get_imei) [ "$2" = 0 ] && echo "356789012345678" ;;
+--nw_get_rat) echo "Current: 3/4/5G" ;;
+--nw_radio_state_get) echo "Get SW radio state:MIPC_NW_RADIO_STATE_ON" ;;
+--at_cmd_old) echo 'AT response:+COPS: 0,2,"42403",13' ;;
+--data_call_get) echo '{"CID":3,"APN":"internet","v4_addr":"10.20.30.40","v4_gw":"10.20.30.1","v4_dns1":"94.200.200.200","v4_dns2":"94.200.200.201","iface":"ccmni3"}' ;;
+*) exit 1 ;;
+esac
+EOF
+cat > "$G8T/bin/logread" <<'EOF'
+#!/bin/sh
+[ -z "${G8_SIGFILE:-}" ] || { cat "$G8_SIGFILE"; exit 0; }
+echo 'Nov 28 10:00:00 kern hlos_nw_fill_signal_info_ind: ss_rsrp 90,ss_rsrq 12,rssnr 3, cqi 5'
+echo 'Nov 28 10:00:10 kern hlos_nw_fill_signal_info_ind: ss_rsrp 102,ss_rsrq 11,rssnr 15, cqi 9'
+echo 'Nov 28 10:00:11 other noise'
+EOF
+cat > "$G8T/bin/ubus" <<'EOF'
+#!/bin/sh
+echo '{"up":true,"ipv4-address":[{"address":"10.20.30.40","mask":30}]}'
+EOF
+cat > "$G8T/bin/jsonfilter" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+case "$2" in
+'@.up') echo true ;;
+*address*) echo 10.20.30.40 ;;
+esac
+EOF
+cat > "$G8T/bin/mt6890-bootctl" <<'EOF'
+#!/bin/sh
+echo "active=a"; echo "booted=b"
+EOF
+chmod +x "$G8T"/bin/*
+printf 'MT6890_PORT_VERSION=v3.2.1\n' > "$G8T/rel"
+printf "DISTRIB_DESCRIPTION='OpenWrt 24.10.0'\n" > "$G8T/owrt"
+g8run() { # <outfile> [env...]: run `call status` on the mock PATH
+	o="$1"; shift
+	env PATH="$G8T/bin:$PATH" G8_LOG="$G8T/log" MT6890_STATUS_CACHE="$G8T/cache.json" \
+		MT6890_RELEASE="$G8T/rel" MT6890_OPENWRT_RELEASE="$G8T/owrt" "$@" \
+		sh "$G8R" call status > "$o" 2>"$G8T/err" < /dev/null
+}
+
+PATH="$G8T/bin:$PATH" sh "$G8R" list > "$G8T/list.json" 2>/dev/null
+check "G8: list is valid JSON" jv "$G8T/list.json"
+check "G8: list names status" grep -q '"status"' "$G8T/list.json"
+
+: > "$G8T/log"; rm -f "$G8T/cache.json"
+g8run "$G8T/ok.json"
+check "G8: status is valid JSON" jv "$G8T/ok.json"
+for g8kv in '"registration":"HOME"' '"sim":"COMPLETE_READY"' '"operator_plmn":"42403"' \
+	'"act":"NR-SA"' '"rat_mode":"3/4/5G"' '"imei":"356789012345678"' '"radio":"ON"' \
+	'"wan_up":true' '"wan_ipv4":"10.20.30.40"' '"bearer_iface":"ccmni3"' '"apn":"internet"' \
+	'"gateway":"10.20.30.1"' '"dns":"94.200.200.200 94.200.200.201"' \
+	'"port_version":"v3.2.1"' '"boot_slot":"b"' '"openwrt_release":"OpenWrt 24.10.0"' \
+	'"rsrp":-102' '"rsrq":-11' '"snr":15' '"cqi":9'; do
+	check "G8: status contains $g8kv" grep -qF -- "$g8kv" "$G8T/ok.json"
+done
+if command -v python3 >/dev/null 2>&1; then
+	check "G8: signal.rsrp == -102 (parsed)" \
+		python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["signal"]["rsrp"]==-102 else 1)' "$G8T/ok.json"
+fi
+check "G8: 7 CLI calls (register sim rat imei radio cops data_call_get), none bare, no signal call" \
+	eval "[ \"\$(wc -l < '$G8T/log')\" = 7 ] && ! grep -qx '' '$G8T/log' && ! grep -qi signal '$G8T/log'"
+n1="$(wc -l < "$G8T/log")"
+g8run "$G8T/ok2.json"
+check "G8: second call within 10 s is served from the cache (no new CLI call)" \
+	eval "[ \"\$(wc -l < '$G8T/log')\" = '$n1' ] && cmp -s '$G8T/ok.json' '$G8T/ok2.json'"
+touch -d '1 minute ago' "$G8T/cache.json" 2>/dev/null || touch -t 200001010000 "$G8T/cache.json"
+g8run "$G8T/ok3.json"
+check "G8: stale cache is refreshed" eval "[ \"\$(wc -l < '$G8T/log')\" -gt '$n1' ]"
+
+rm -f "$G8T/cache.json"
+g8n2="$(wc -l < "$G8T/log")"
+g8t0="$(date +%s)"
+g8run "$G8T/hang.json" G8_HANG=1
+g8t1="$(date +%s)"
+check "G8: hanging CLI -> status returns within 45 s ($((g8t1 - g8t0)) s)" [ $((g8t1 - g8t0)) -le 45 ]
+check "G8: hanging CLI -> valid JSON" jv "$G8T/hang.json"
+for g8kv in '"registration":"n/a"' '"sim":"n/a"' '"act":"n/a"' '"imei":"n/a"' '"apn":"n/a"' '"rsrp":-102'; do
+	check "G8: hanging CLI -> $g8kv" grep -qF -- "$g8kv" "$G8T/hang.json"
+done
+check "G8: hanging CLI -> modem marked dead after the first timeout (exactly 1 call)" \
+	[ "$(( $(wc -l < "$G8T/log") - g8n2 ))" = 1 ]
+
+# H4: both RIL signal formats (exact device lines) through the mocked logread
+H4LTE='Nov 29 10:00:00 daemon.debug user.debug : [RIL-NW]hlos_nw_fill_signal_info_ind:2486, ss_rsrp 102,ss_rsrq 12,rssnr 45, cqi 11'
+H4NR='Nov 29 10:00:05 daemon.debug user.debug : [RIL-NW]hlos_nw_fill_signal_info_ind:2526, NR ss_rssi 16,ss_rsrq 12  ss_rsrp 92,ss_sinrs 10'
+h4run() { # <name> <logread-file-content...>: sets $G8T/<name>.json
+	h4n="$1"; shift
+	printf '%s\n' "$@" > "$G8T/$h4n.sig"
+	rm -f "$G8T/cache.json"
+	g8run "$G8T/$h4n.json" G8_SIGFILE="$G8T/$h4n.sig"
+}
+check "H4: default mock (old LTE line) -> rat LTE" grep -qF -- '"cqi":9,"rat":"LTE"}' "$G8T/ok.json"
+h4run lte "$H4LTE"
+check "H4: LTE line -> rsrp -102 rsrq -12 snr 45 cqi 11 rat LTE" \
+	grep -qF -- '"signal":{"rsrp":-102,"rsrq":-12,"snr":45,"cqi":11,"rat":"LTE"}' "$G8T/lte.json"
+h4run nr "$H4NR"
+check "H4: NR line -> rsrp -92 rsrq -12 snr 10 cqi null rat NR" \
+	grep -qF -- '"signal":{"rsrp":-92,"rsrq":-12,"snr":10,"cqi":null,"rat":"NR"}' "$G8T/nr.json"
+check "H4: NR status is valid JSON" jv "$G8T/nr.json"
+h4run none 'Nov 29 10:00:00 other noise' 'Nov 29 10:00:01 more noise'
+check "H4: logread with neither format -> all null" \
+	grep -qF -- '"signal":{"rsrp":null,"rsrq":null,"snr":null,"cqi":null,"rat":null}' "$G8T/none.json"
+check "H4: all-null status is valid JSON" jv "$G8T/none.json"
+h4run mixed "$H4LTE" "$H4NR"
+check "H4: LTE then NR -> NR values win" \
+	grep -qF -- '"signal":{"rsrp":-92,"rsrq":-12,"snr":10,"cqi":null,"rat":"NR"}' "$G8T/mixed.json"
+h4run mixed2 "$H4NR" "$H4LTE"
+check "H4: NR then LTE -> last (LTE) line wins" \
+	grep -qF -- '"signal":{"rsrp":-102,"rsrq":-12,"snr":45,"cqi":11,"rat":"LTE"}' "$G8T/mixed2.json"
+h4run negsnr 'x hlos_nw_fill_signal_info_ind:2526, NR ss_rssi 16,ss_rsrq 12  ss_rsrp 92,ss_sinrs -3'
+check "H4: NR negative ss_sinrs kept as printed (-3)" \
+	grep -qF -- '"snr":-3,"cqi":null,"rat":"NR"' "$G8T/negsnr.json"
+rm -f "$G8T/cache.json"
+rm -rf "$G8T"
+
+# --- I1 (issue #10): opkg feeds -------------------------------------------
+# Stock distfeeds pointed at downloads.openwrt.org/.../targets/mt6890 and
+# .../packages/aarch64_cortex-a55/*: all six 404 (upstream has no mt6890 target
+# and no a55 arch feed). The image now ships our signed core feed on GitHub
+# release assets + the five upstream aarch64_cortex-a53 feeds, and opkg.conf
+# accepts a53 packages (same ABI).
+DF="$TOP/target/linux/mt6890/base-files/etc/opkg/distfeeds.conf"
+BFM="$TOP/target/linux/mt6890/base-files.mk"
+OPC="$TOP/package/system/opkg/files/opkg.conf"
+OPM="$TOP/package/system/opkg/Makefile"
+PF="$TOP/scripts/publish-feed.py"
+check "I1: distfeeds.conf shipped by the target" [ -f "$DF" ]
+check "I1: exactly 6 src/gz lines" [ "$(grep -c '^src/gz ' "$DF" 2>/dev/null)" = 6 ]
+check "I1: no other active (non-comment) lines" \
+	[ "$(grep -v '^[[:space:]]*\(#\|$\)' "$DF" 2>/dev/null | grep -vc '^src/gz ')" = 0 ]
+check "I1: core line = GitHub release download base + port version placeholder, no trailing slash" \
+	grep -qx 'src/gz mt6890_core https://github.com/Mr-JoE1/openwrt-mt6890/releases/download/@MT6890_PORT_VERSION@' "$DF"
+check "I1: no hardcoded vX.Y.Z in distfeeds.conf" [ -z "$(grep -E 'v[0-9]+\.[0-9]+\.[0-9]+' "$DF" 2>/dev/null | grep -v '^#')" ]
+for i1f in base luci packages routing telephony; do
+	check "I1: openwrt_$i1f -> upstream aarch64_cortex-a53/$i1f" \
+		grep -qx "src/gz openwrt_$i1f https://downloads.openwrt.org/releases/24.10.8/packages/aarch64_cortex-a53/$i1f" "$DF"
+done
+check "I1: no a55 in any feed line" [ -z "$(grep '^src/gz ' "$DF" 2>/dev/null | grep 'a55')" ]
+check "I1: no downloads.openwrt.org URL mentions mt6890" \
+	[ -z "$(grep 'downloads\.openwrt\.org' "$DF" 2>/dev/null | grep -i 'mt6890')" ]
+check "I1: base-files.mk derives the version from the etc/mt6890_release stamp" \
+	sh -c 'grep -q "mt6890_release" "$1" && grep -q "@MT6890_PORT_VERSION@" "$1"' _ "$BFM"
+check "I1: base-files.mk substitutes the placeholder in install-target (before the append step)" \
+	sh -c 'sed -n "/^define Package\/base-files\/install-target/,/^endef/p" "$1" | grep -q "etc/opkg/distfeeds.conf"' _ "$BFM"
+check "I1: base-files.mk neutralises FeedSourcesAppendOPKG (no stock lines appended)" \
+	grep -q '^define FeedSourcesAppendOPKG' "$BFM"
+check "I1: opkg.conf keeps dest/lists_dir/overlay_root" \
+	sh -c 'for l in "dest root /" "dest ram /tmp" "lists_dir ext /var/opkg-lists" "option overlay_root /overlay"; do grep -qx "$l" "$1" || exit 1; done' _ "$OPC"
+for i1a in 'all 1' 'noarch 1'; do
+	check "I1: opkg.conf has arch $i1a" grep -qx "arch $i1a" "$OPC"
+done
+check "I1: opkg.conf has an a55 arch line" grep -q '^arch aarch64_cortex-a55 [0-9]' "$OPC"
+check "I1: opkg.conf has an a53 arch line" grep -q '^arch aarch64_cortex-a53 [0-9]' "$OPC"
+i1p55="$(sed -n 's/^arch aarch64_cortex-a55 \([0-9]*\)$/\1/p' "$OPC")"
+i1p53="$(sed -n 's/^arch aarch64_cortex-a53 \([0-9]*\)$/\1/p' "$OPC")"
+check "I1: a55 priority number > a53 (opkg prefers the higher number)" \
+	[ -n "$i1p55" ] && [ -n "$i1p53" ] && [ "$i1p55" -gt "$i1p53" ]
+check "I1: a53 priority > all/noarch" [ -n "$i1p53" ] && [ "$i1p53" -gt 1 ]
+check "I1: opkg.conf comment explains why (no a55 feed upstream)" grep -q '^#.*no .*a55' "$OPC"
+check "I1: check_signature stays (opkg Makefile appends it under SIGNATURE_CHECK)" \
+	sh -c 'sed -n "/ifneq (\$(CONFIG_SIGNATURE_CHECK),)/,/endif/p" "$1" | grep -q "option check_signature"' _ "$OPM"
+check "I1: publish-feed.py present" [ -f "$PF" ]
+I1T="$(mktemp -d "${TMPDIR:-/tmp}/i1.XXXXXX")"
+check "I1: publish-feed.py compiles" env PYTHONPYCACHEPREFIX="$I1T/pyc" python3 -m py_compile "$PF"
+mkdir -p "$I1T/feed"
+printf 'gz' > "$I1T/feed/Packages.gz"; printf 'sig' > "$I1T/feed/Packages.sig"; printf 'ipkdata' > "$I1T/feed/x.ipk"
+# no-network proof: sockets are disabled inside the interpreter
+i1run() { # <dir> [args...]
+	d="$1"; shift
+	PYTHONPYCACHEPREFIX="$I1T/pyc" python3 -c '
+import runpy, socket, sys
+def _no(*a, **k): raise SystemExit("NETWORK ATTEMPTED")
+socket.socket.connect = _no
+socket.create_connection = _no
+socket.getaddrinfo = _no
+sys.argv = ["publish-feed.py"] + sys.argv[1:]
+runpy.run_path("'"$PF"'", run_name="__main__")
+' --tag v0.0.0 --token-env I1_NO_SUCH_TOKEN --dir "$d" "$@"
+}
+i1run "$I1T/feed" --dry-run > "$I1T/dry.out" 2>"$I1T/dry.err"; i1rc=$?
+check "I1: --dry-run exits 0 with no network and no token" [ "$i1rc" = 0 ]
+check "I1: --dry-run lists exactly 3 files" [ "$(grep -c 'x\.ipk\|Packages\.gz\|Packages\.sig' "$I1T/dry.out")" = 3 ]
+check "I1: --dry-run prints sizes" grep -q 'x\.ipk.*7' "$I1T/dry.out"
+rm -f "$I1T/feed/Packages.sig"
+i1run "$I1T/feed" --dry-run > "$I1T/nosig.out" 2>"$I1T/nosig.err"; i1rc=$?
+check "I1: missing Packages.sig -> non-zero" [ "$i1rc" != 0 ]
+check "I1: missing Packages.sig is named in the error" grep -q 'Packages\.sig' "$I1T/nosig.err"
+printf 'sig' > "$I1T/feed/Packages.sig"; rm -f "$I1T/feed/Packages.gz"
+i1run "$I1T/feed" --dry-run > /dev/null 2>&1; i1rc=$?
+check "I1: missing Packages.gz -> non-zero" [ "$i1rc" != 0 ]
+printf 'gz' > "$I1T/feed/Packages.gz"
+i1run "$I1T/feed" > "$I1T/real.out" 2>"$I1T/real.err"; i1rc=$?
+check "I1: real run without the token env var -> non-zero, before any network" [ "$i1rc" != 0 ]
+check "I1: token value is never echoed (only the env var name)" \
+	sh -c '! grep -q "ghp_\|github_pat_" "$1" "$2"' _ "$I1T/real.out" "$I1T/real.err"
+rm -rf "$I1T"
+
+# H4(b): the maintainer must enable the busybox hostname applet in .config
+echo "AUDIT .config line the maintainer must set (do not edit .config here): CONFIG_BUSYBOX_CONFIG_HOSTNAME=y"
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

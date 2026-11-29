@@ -1,0 +1,27 @@
+#!/bin/sh
+# Mock of the vendor /sbin/wifi on a COLD boot (v3.2.2 H1d evidence): the
+# driver creates /sys/class/net/ra0 and rai0 only when the card loads. A bare
+# `up` (after 1 s of work) creates BOTH interface dirs with carrier=1 and the
+# IFF_UP flag; a bare `down` only drops carrier/flags where the dirs exist.
+# Logs "wifi <argv>" to $MOCK_WIFI_LOG. A devname argument is rejected.
+echo "wifi $*" >> "$MOCK_WIFI_LOG"
+if [ -n "${2:-}" ]; then
+	echo "DEVNAME $*" >> "$MOCK_WIFI_LOG"
+	exit 1
+fi
+sleep 1
+case "$1" in
+up)
+	for i in ra0 rai0; do
+		mkdir -p "$MTWIFI_SYSNET/$i"
+		echo 1 > "$MTWIFI_SYSNET/$i/carrier"
+		echo 0x1003 > "$MTWIFI_SYSNET/$i/flags"
+	done ;;
+down)
+	for i in ra0 rai0; do
+		[ -d "$MTWIFI_SYSNET/$i" ] || continue
+		echo 0 > "$MTWIFI_SYSNET/$i/carrier"
+		echo 0x1002 > "$MTWIFI_SYSNET/$i/flags"
+	done ;;
+esac
+exit 0

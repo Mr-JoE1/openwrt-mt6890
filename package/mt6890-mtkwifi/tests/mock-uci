@@ -1,0 +1,75 @@
+#!/bin/sh
+# Minimal uci emulator for host tests (no host uci binary in this tree).
+# Supports: [-c dir] [-q] show|get|set|delete|commit <pkg>[.<sec>[.<opt>]][=val]
+# State: <dir>/<pkg> in UCI text format (as uci would write it); parsed into
+# flat lines "pkg.sec=type" / "pkg.sec.opt=val" in memory (a temp file) and
+# written back, in the same text format, only by `commit`.
+# `show` prints like uci: sections unquoted type, option values single-quoted.
+
+dir=/etc/config
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-c) dir="$2"; shift 2 ;;
+	-q) shift ;;
+	*) break ;;
+	esac
+done
+cmd="$1"; arg="$2"
+pkg="${arg%%[.=]*}"
+[ -n "$pkg" ] || exit 1
+
+flat="$(mktemp "${TMPDIR:-/tmp}/mock-uci.XXXXXX")" || exit 1
+trap 'rm -f "$flat" "$flat.n"' EXIT
+
+# text -> flat; a uncommitted-state file survives between invocations
+state="$dir/.$pkg.flat"
+if [ -f "$state" ]; then
+	cp "$state" "$flat"
+elif [ -f "$dir/$pkg" ]; then
+	awk -v p="$pkg" '
+	function unq(s) { gsub(/^[\047"]|[\047"]$/, "", s); return s }
+	$1 == "config" { sec = unq($3); if (sec == "") sec = "cfg" ++n; print p "." sec "=" $2; next }
+	$1 == "option" {
+		v = $0; sub(/^[ \t]*option[ \t]+[^ \t]+[ \t]+/, "", v)
+		print p "." sec "." $2 "=" unq(v)
+	}' "$dir/$pkg" > "$flat"
+fi
+
+save() { cp "$flat" "$state"; }
+
+case "$cmd" in
+show)
+	[ -s "$flat" ] || exit 1
+	awk -F= '{
+		k = $1; v = substr($0, length(k) + 2)
+		if (k ~ /\..*\./) print k "=\047" v "\047"; else print k "=" v
+	}' "$flat"
+	;;
+get)
+	awk -v k="$arg" -F= '$1 == k { print substr($0, length(k) + 2); f = 1 } END { exit !f }' "$flat"
+	;;
+set)
+	k="${arg%%=*}"; v="${arg#*=}"
+	if awk -v k="$k" -F= '$1 == k { f = 1 } END { exit !f }' "$flat"; then
+		awk -v k="$k" -v v="$v" -F= '$1 == k { print k "=" v; next } { print }' "$flat" > "$flat.n"
+		mv "$flat.n" "$flat"
+	else
+		echo "$k=$v" >> "$flat"
+	fi
+	save
+	;;
+delete)
+	grep -q "^$arg[.=]" "$flat" || exit 1
+	grep -v "^$arg[.=]" "$flat" > "$flat.n"; mv "$flat.n" "$flat"
+	save
+	;;
+commit)
+	awk -F= '{
+		k = $1; v = substr($0, length(k) + 2)
+		if (k ~ /\..*\./) { o = k; sub(/^[^.]*\.[^.]*\./, "", o); print "\toption " o " \047" v "\047" }
+		else { s = k; sub(/^[^.]*\./, "", s); print ""; print "config " v " \047" s "\047" }
+	}' "$flat" > "$dir/$pkg"
+	rm -f "$state"
+	;;
+*) exit 1 ;;
+esac

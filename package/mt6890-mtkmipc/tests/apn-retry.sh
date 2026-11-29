@@ -95,6 +95,11 @@ check() { d="$1"; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
 has()   { grep -qF -- "$2" "$1"; }
 hasnt() { ! grep -qF -- "$2" "$1"; }
 cnt()   { grep -cF -- "$2" "$1"; }
+before_l() { # first line with $2 precedes first line with $3
+	la="$(grep -nF -- "$2" "$1" | head -n 1 | cut -d: -f1)"
+	lb="$(grep -nF -- "$3" "$1" | head -n 1 | cut -d: -f1)"
+	[ -n "$la" ] && [ -n "$lb" ] && [ "$la" -lt "$lb" ]
+}
 alive() {
 	[ -f "$HANG_PIDS" ] || return 1
 	while read -r p; do kill -0 "$p" 2>/dev/null && return 0; done < "$HANG_PIDS"
@@ -107,6 +112,7 @@ reset() {
 	done
 	rm -f "$MOCK_MIPC_SIM_N"
 	export MOCK_MIPC_SIM_SEQ= MOCK_MIPC_SIM= MOCK_MIPC_HANG= MOCK_MIPC_PROV="$PROV_DU"
+	export MOCK_MIPC_RAT= MOCK_MIPC_RAT_HANG=
 	export MOCK_UCI_PROTO=mtkmipc MOCK_UCI_AUTOCONF= MOCK_UCI_APN= MOCK_UCI_PLMN=
 }
 run_apn() { # bounded run; sets rc, el
@@ -153,8 +159,8 @@ check "happy: rc 0" [ "$rc" -eq 0 ]
 check "happy: radio on (stock check_sim)" has "$MOCK_MIPC_LOG" "--nw_radio_state_set | 1"
 check "happy: 1 SIM poll" [ "$(cnt "$MOCK_MIPC_LOG" '--show_sim_status')" -eq 1 ]
 check "happy: provisioned once" [ "$(cnt "$MOCK_MIPC_LOG" '--apn_provision_by_sim')" -eq 1 ]
-check "happy: order radio, sim, provision" \
-	[ "$(cut -d' ' -f1 "$MOCK_MIPC_LOG" | tr '\n' ' ')" = "--nw_radio_state_set --show_sim_status --apn_provision_by_sim " ]
+check "happy: order radio, sim, rat read, provision" \
+	[ "$(cut -d' ' -f1 "$MOCK_MIPC_LOG" | tr '\n' ' ')" = "--nw_radio_state_set --show_sim_status --nw_get_rat --apn_provision_by_sim " ]
 check "happy: never calls data_call_act" hasnt "$MOCK_MIPC_LOG" "--data_call_act"
 check "happy: never polls register status" hasnt "$MOCK_MIPC_LOG" "--show_register_status"
 check "happy: never sets proto none" hasnt "$MOCK_UCI_LOG" "proto=none"
@@ -247,6 +253,38 @@ for p in mtkmipc none ''; do
 	run_apn
 	check "proto '$p' without apn: provisioned" has "$MOCK_UCI_LOG" "set network.wan.proto=mtkmipc"
 done
+
+# --- C9. default RAT (v3.2.1 G5; stock sbin/firstboot:72-73 forces 21) ---
+# raw non-stock mask (LTE only "5"): exactly one --nw_set_rat 21, before provisioning
+reset
+export MOCK_MIPC_RAT=5
+run_apn
+check "rat 5: rc 0" [ "$rc" -eq 0 ]
+check "rat 5: exactly one --nw_set_rat 21" [ "$(cnt "$MOCK_MIPC_LOG" '--nw_set_rat | 21')" -eq 1 ]
+check "rat 5: only one set call" [ "$(cnt "$MOCK_MIPC_LOG" '--nw_set_rat')" -eq 1 ]
+check "rat 5: set before provisioning" before_l "$MOCK_MIPC_LOG" "--nw_set_rat" "--apn_provision_by_sim"
+check "rat 5: logged before" has "$MOCK_LOGGER_LOG" "RAT mask '5' is not a stock mode"
+check "rat 5: logged after" has "$MOCK_LOGGER_LOG" "RAT after set:"
+check "rat 5: provisioning still runs" has "$MOCK_UCI_LOG" "set network.wan.apn=du"
+# text form of a known mode, and listed modes: untouched
+for r in '3/4/5G' 4G/5G 21 19 15 3; do
+	reset
+	export MOCK_MIPC_RAT="$r"
+	run_apn
+	check "rat $r: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+	check "rat $r: provisioning still runs" has "$MOCK_MIPC_LOG" "--apn_provision_by_sim"
+done
+# read hangs 20 s: watchdog (8 s) kills it, no set, script carries on
+reset
+export MOCK_MIPC_RAT_HANG=1
+run_apn
+echo "  rat hang: rc=$rc elapsed=${el}s"
+check "rat hang: rc 0" [ "$rc" -eq 0 ]
+check "rat hang: no --nw_set_rat" hasnt "$MOCK_MIPC_LOG" "--nw_set_rat"
+check "rat hang: continues to provisioning" has "$MOCK_MIPC_LOG" "--apn_provision_by_sim"
+check "rat hang: within the watchdog budget (< 20 s)" [ "$el" -lt 20 ]
+check "rat hang: hung CLI killed" eval "! alive"
+check "rat hang: apn still written" has "$MOCK_UCI_LOG" "set network.wan.apn=du"
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

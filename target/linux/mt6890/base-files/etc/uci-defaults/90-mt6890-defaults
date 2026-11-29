@@ -5,18 +5,37 @@
 # system.@system[0].hostname='MobileRouter', zonename='Asia/Dubai',
 # timezone='<+04>-4'). uci-defaults scripts are deleted by
 # /etc/init.d/boot after they exit 0.
+#
+# v3.2.1 G1: hostname default is now 'Mr-JoE1-DWR2000M' (port credit),
+# replacing the stock 'MobileRouter'. It is applied ONLY when the
+# hostname is still a default (unset/OpenWrt/MobileRouter): on a
+# sysupgrade with kept settings the restored /etc/config/system may
+# carry a user-set name, and that must never be clobbered. Zone defaults
+# are facts of the device model and stay unconditional.
 
-. /lib/functions.sh
+command -v board_name >/dev/null 2>&1 || . /lib/functions.sh
 
 case "$(board_name)" in
 dlink,dwr-2000m-a3|\
 mediatek,evb6890v1_64_cpe_nand)
-	uci -q batch <<-EOF
-		set system.@system[0].hostname='MobileRouter'
-		set system.@system[0].zonename='Asia/Dubai'
-		set system.@system[0].timezone='<+04>-4'
-		commit system
-	EOF
+	cur="$(uci -q get system.@system[0].hostname)"
+	case "$cur" in
+	""|OpenWrt|MobileRouter)
+		uci -q batch <<-EOF
+			set system.@system[0].hostname='Mr-JoE1-DWR2000M'
+			set system.@system[0].zonename='Asia/Dubai'
+			set system.@system[0].timezone='<+04>-4'
+			commit system
+		EOF
+		;;
+	*)
+		uci -q batch <<-EOF
+			set system.@system[0].zonename='Asia/Dubai'
+			set system.@system[0].timezone='<+04>-4'
+			commit system
+		EOF
+		;;
+	esac
 	;;
 esac
 

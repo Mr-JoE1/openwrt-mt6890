@@ -12,6 +12,7 @@
 #   2. wait for --show_sim_status COMPLETE_READY, bounded by
 #      MT6890_APN_BUDGET (300 s) in MT6890_APN_POLL (10 s) steps
 #      (NOT IN STOCK: our only deviation, this runs at boot before RIL is up)
+#   2b. RAT default (v3.2.1 G5): raw non-stock --nw_get_rat mask -> set 21
 #   3. --apn_provision_by_sim once; empty apn -> exit 0
 #   4. provisioned plmn == network.wan.plmn -> exit 0
 #   5. network.wan.proto=mtkmipc + apn auth username password iptype iaapn
@@ -127,6 +128,25 @@ while :; do
 		break
 	fi
 done
+
+# 2b. default RAT (v3.2.1 G5). Stock sbin/firstboot:72-73 forces
+# --nw_set_rat 21 (3G/4G/5G); a modem NV left with a raw non-stock mask
+# (e.g. "Current: 5" = LTE only) never attaches to NR. Only a plain integer
+# outside the known modes 3 15 19 21 is rewritten, once. Text replies
+# ("3/4/5G" = known mode), listed modes, timeout or empty output: do nothing
+# (never blocks the dial; the probe watchdog bounds the call).
+probe mipc_wan_cli --nw_get_rat 0
+rat_cur="$(echo "$out" | sed -n 's/^[[:space:]]*Current:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n1)"
+case "$rat_cur" in
+'' | *[!0-9]*) ;;
+3 | 15 | 19 | 21) ;;
+*)
+	log "RAT mask '${rat_cur}' is not a stock mode: nw_set_rat 21 (stock firstboot:72-73)"
+	probe mipc_wan_cli --nw_set_rat 21
+	probe mipc_wan_cli --nw_get_rat 0
+	log "RAT after set: $(echo "$out" | head -n1)"
+	;;
+esac
 
 # 3. APN from the SIM database (stock check_sim)
 probe mipc_wan_cli --apn_provision_by_sim

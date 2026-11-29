@@ -1,0 +1,21 @@
+#!/bin/sh
+# Mock of iwpriv: records argv (fields joined by '|') to $MOCK_IWPRIV_LOG.
+# Behaves like the device (v3.2.2 H1c): `set SSID1=<x>` (a .dat key) is
+# rejected, rc 255, "Invalid argument"; `set SSID=<x>` is accepted and, when
+# $MOCK_IWINFO_DIR/<if>.essid exists and MOCK_IWPRIV_NOFLIP is unset, takes
+# effect (the mock iwinfo then reports it). $MOCK_IWPRIV_RC, when set,
+# overrides the exit status of an otherwise accepted call.
+printf '%s' "iwpriv" >> "$MOCK_IWPRIV_LOG"
+for a in "$@"; do printf '|%s' "$a" >> "$MOCK_IWPRIV_LOG"; done
+echo >> "$MOCK_IWPRIV_LOG"
+case "${3:-}" in
+SSID1=*)
+	echo "$1      set (8BE2): Invalid argument" >&2
+	exit 255 ;;
+SSID=*)
+	if [ -z "${MOCK_IWPRIV_NOFLIP:-}" ] && [ -n "${MOCK_IWINFO_DIR:-}" ] \
+		&& [ -e "$MOCK_IWINFO_DIR/$1.essid" ]; then
+		printf '%s\n' "${3#SSID=}" > "$MOCK_IWINFO_DIR/$1.essid"
+	fi ;;
+esac
+exit "${MOCK_IWPRIV_RC:-0}"

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Mock of `iwinfo <if> info`: prints the ESSID line from
+# $MOCK_IWINFO_DIR/<if>.essid (quoted, as the real CLI does) plus a second
+# line; prints nothing and exits 1 when that file is absent.
+[ "${2:-}" = info ] || exit 1
+f="$MOCK_IWINFO_DIR/$1.essid"
+[ -e "$f" ] || exit 1
+IFS= read -r essid < "$f"
+printf '%-9s ESSID: "%s"\n' "$1" "$essid"
+printf '          Access Point: 00:11:22:33:44:55\n'

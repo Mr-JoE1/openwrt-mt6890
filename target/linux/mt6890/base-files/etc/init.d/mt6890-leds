@@ -4,7 +4,7 @@
 # every 10 s, modem state read through the 8 s probe() watchdog
 # (mipc_wan_cli hangs forever when the MIPC server is down).
 #
-# Panel-verified LED map (the only nodes this service ever writes):
+# Panel-verified LED map (plus the v3.2.1 G6 wifi-led nodes, see below):
 #   led9514:green:power       power green  always on
 #   led9511:green:lte-rssi    4G green     registered, RAT == LTE
 #   led9508:green:nr-rssi     5G green     registered, RAT == NR
@@ -24,8 +24,11 @@
 # polls; LEDs are written only when the applied state changes.
 #
 # probe() is the verbatim watchdog except for its temp file: it writes
-# /tmp/.mt6890_leds_g_out, NOT the shared /tmp/.g_out, because the apn
-# script (same probe, /tmp/.g_out) runs concurrently at boot.
+# ${TMPDIR:-/tmp}/.mt6890_leds_g_out.<loop pid>, NOT the shared /tmp/.g_out,
+# because the apn script (same probe, /tmp/.g_out) runs concurrently at
+# boot. The name is per process (v3.2.2 H3b): a fixed name let two
+# concurrent probes (two loops, two test runs) clobber each other's output.
+# The loop removes the file on exit (EXIT trap).
 # MT6890_LEDS_{SYSFS,INTERVAL,POLLS,LOCK,PIDFILE} are test knobs only
 # (defaults: real sysfs, 10 s, poll forever, /var/lock/mt6890-leds.lock,
 # /var/run/mt6890-leds.pid). POSIX sh (busybox). Kept as text: it is the
@@ -47,10 +50,11 @@ STOP=5
 USE_PROCD=1
 
 LEDS_SH='PATH=$PATH:/usr/bin:/usr/sbin
+g_out="${TMPDIR:-/tmp}/.mt6890_leds_g_out.$$"
 probe() {
-  ( "$@" >/tmp/.mt6890_leds_g_out 2>&1 & gp=$!; sleep 8; kill $gp >/dev/null 2>&1
+  ( "$@" >"$g_out" 2>&1 & gp=$!; sleep 8; kill $gp >/dev/null 2>&1
     wait $gp >/dev/null 2>&1 )
-  out=$(cat /tmp/.mt6890_leds_g_out 2>/dev/null)
+  out=$(cat "$g_out" 2>/dev/null)
 }
 sysfs="${MT6890_LEDS_SYSFS:-/sys/class/leds}"
 interval="${MT6890_LEDS_INTERVAL:-10}"
@@ -88,7 +92,10 @@ if [ "$haveflock" = 1 ]; then
 	flock -u 9
 	exec 9>&-
 fi
-cleanup() { [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] && rm -f "$pidf"; }
+cleanup() {
+	rm -f "$g_out"
+	[ "$(cat "$pidf" 2>/dev/null)" = "$$" ] && rm -f "$pidf"
+}
 trap cleanup EXIT
 L_PWR="led9514:green:power"
 L_4G="led9511:green:lte-rssi"
@@ -142,8 +149,48 @@ for n in "$L_4G" "$L_5G" "$L_4R" "$L_5R"; do
 	[ -e "$sysfs/$n/trigger" ] && echo none > "$sysfs/$n/trigger" 2>/dev/null
 done
 led "$L_PWR" 1
+# v3.2.1 G6: Wi-Fi LED. Stock behaviour = solid green while Wi-Fi is up
+# (observed on stock); the vendor driver never feeds the wifi-sta-con
+# trigger, so userspace drives it: green 255 when ra0 (2.4G) or rai0 (5G)
+# has carrier == 1, else 0. Written only when the value changes. Red and
+# blue wifi channels are forced to 0 once at start. Missing nodes tolerated.
+# v3.2.2 H3 (#8): the input is <if>/carrier, NOT operstate - mt_wifi never
+# sets operstate (reads "unknown" always) but raises carrier when the AP
+# beacons. Only when the carrier file is unreadable (the kernel refuses the
+# read while the netdev is down, or the node is missing) the IFF_UP bit
+# (0x1) of <if>/flags decides. operstate is never consulted.
+# MT6890_LEDS_NET (test knob, default /sys/class/net) is the netdev base.
+netsys="${MT6890_LEDS_NET:-/sys/class/net}"
+L_WG="led9516:green:wifi-led"
+wled() {
+	[ -e "$sysfs/$1/brightness" ] || return 0
+	{ echo "$2" > "$sysfs/$1/brightness"; } 2>/dev/null
+	return 0
+}
+wled led9515:red:wifi-led 0
+wled led9517:blue:wifi-led 0
+wlast=
+wifi_led() {
+	wv=0
+	for wi in ra0 rai0; do
+		if wc=$(cat "$netsys/$wi/carrier" 2>/dev/null); then
+			[ "$wc" = 1 ] && wv=255
+		else
+			wf=$(cat "$netsys/$wi/flags" 2>/dev/null)
+			case "$wf" in
+			0x*[!0-9a-fA-F]*|0x) wf= ;;
+			0x*) [ $((wf & 1)) -eq 1 ] && wv=255 ;;
+			esac
+		fi
+	done
+	[ "$wv" = "$wlast" ] && return 0
+	wled "$L_WG" "$wv"
+	wlast="$wv"
+	return 0
+}
 applied= cand= seen=0 i=0
 while :; do
+	wifi_led
 	classify
 	if [ "$st" = "$cand" ]; then
 		seen=$((seen + 1))

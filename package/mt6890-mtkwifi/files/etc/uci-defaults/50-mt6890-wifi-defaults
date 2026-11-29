@@ -1,0 +1,117 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# v3.2.1 G2: first-boot Wi-Fi defaults from the device sticker.
+#
+# Stock applies W2G_SSID/W2G_PWD and W5G_SSID/W5G_PWD from
+# /customer/cpe/code/user_code (plain KEY=value text, read there with
+# `cpe_code -r KEY` = cfg_ctrl) into the .dat profiles on first boot
+# (stock etc/init.d/cpe-daemon:95-120). This script does the same through
+# UCI for the netifd "mtwifi" handler, with a tiny POSIX parser (no cfg_ctrl;
+# the file may be absent).
+#
+# Runs only when /etc/config/wireless has no wifi-iface, so a user or
+# sysupgrade-restored config is never touched. Creates (replacing the
+# iface-less wifi-device stubs of the shipped /etc/config/wireless):
+#   radio0  ra0   2g  HT40  channel auto  country AE  + one AP
+#   radio1  rai0  5g  VHT80 channel auto  country AE  + one AP
+# Encryption is sae-mixed (WPA2-PSK/WPA3-SAE): mtwifi.sh mtwifi_crypto maps
+# it to AuthMode WPA2PSKWPA3PSK / EncrypType AES.
+#
+# Per band, when the sticker has no usable SSID/key (SSID 1..32 chars, key
+# 8..63 chars) the fallback is used: SSID Mr-JoE1-DWR2000M-2.4G / -5G and key
+# = lowercase hex of the last 3 bytes of the ra0 MAC, written twice
+# (aa:bb:cc:dd:ee:ff -> ddeeffddeeff, 12 chars). If a fallback key is needed
+# and no MAC can be read yet (driver not loaded), exit 1 so uci-defaults
+# keeps this script for the next boot instead of shipping a guessable key.
+#
+# Test overrides: MT6890_USER_CODE, MT6890_WIFI_MAC_FILE, MT6890_UCI_CONFDIR
+# (uci -c dir), MT6890_UCI (uci binary).
+
+USER_CODE="${MT6890_USER_CODE:-/customer/cpe/code/user_code}"
+MAC_FILE="${MT6890_WIFI_MAC_FILE:-}"
+UCI_BIN="${MT6890_UCI:-uci}"
+
+u() {
+	if [ -n "${MT6890_UCI_CONFDIR:-}" ]; then
+		"$UCI_BIN" -c "$MT6890_UCI_CONFDIR" "$@"
+	else
+		"$UCI_BIN" "$@"
+	fi
+}
+
+# existing wifi-iface -> leave everything alone
+if u -q show wireless 2>/dev/null | grep -q '=wifi-iface$'; then
+	exit 0
+fi
+
+# uc_get KEY: value of KEY=value from the sticker file (CR/quotes stripped)
+uc_get() {
+	[ -r "$USER_CODE" ] || return 0
+	sed -n "s/^$1=//p" "$USER_CODE" 2>/dev/null | head -n1 | tr -d '\r' |
+		sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+# fallback key from the MAC (empty output if unavailable)
+mac_key() {
+	local f m
+	if [ -n "$MAC_FILE" ]; then
+		f="$MAC_FILE"
+	else
+		for f in /sys/class/net/ra0/address /sys/class/net/br-lan/address \
+			/sys/class/net/eth0/address; do
+			[ -r "$f" ] && break
+		done
+	fi
+	[ -r "$f" ] || return 0
+	m="$(tr -d ':\n\r ' < "$f" | tr 'A-F' 'a-f')"
+	case "$m" in
+	*[!0-9a-f]*|"") return 0 ;;
+	esac
+	[ "${#m}" -eq 12 ] || return 0
+	m="${m#${m%??????}}"
+	echo "$m$m"
+}
+
+s2g="$(uc_get W2G_SSID)"; k2g="$(uc_get W2G_PWD)"
+s5g="$(uc_get W5G_SSID)"; k5g="$(uc_get W5G_PWD)"
+
+valid() { # <ssid> <key>
+	[ -n "$1" ] && [ "${#1}" -le 32 ] && [ "${#2}" -ge 8 ] && [ "${#2}" -le 63 ]
+}
+
+fbkey=""
+if ! valid "$s2g" "$k2g" || ! valid "$s5g" "$k5g"; then
+	fbkey="$(mac_key)"
+	[ -n "$fbkey" ] || exit 1
+fi
+valid "$s2g" "$k2g" || { s2g="Mr-JoE1-DWR2000M-2.4G"; k2g="$fbkey"; }
+valid "$s5g" "$k5g" || { s5g="Mr-JoE1-DWR2000M-5G"; k5g="$fbkey"; }
+
+# drop iface-less device stubs (wifidev0/wifidev1) and rebuild
+for sec in $(u -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+	u -q delete "wireless.$sec"
+done
+
+mk() { # <idx> <ifname> <band> <htmode> <ssid> <key>
+	u set "wireless.radio$1=wifi-device"
+	u set "wireless.radio$1.type=mtwifi"
+	u set "wireless.radio$1.main_ifname=$2"
+	u set "wireless.radio$1.band=$3"
+	u set "wireless.radio$1.channel=auto"
+	u set "wireless.radio$1.htmode=$4"
+	u set "wireless.radio$1.country=AE"
+	u set "wireless.default_radio$1=wifi-iface"
+	u set "wireless.default_radio$1.device=radio$1"
+	u set "wireless.default_radio$1.network=lan"
+	u set "wireless.default_radio$1.mode=ap"
+	u set "wireless.default_radio$1.ssid=$5"
+	u set "wireless.default_radio$1.encryption=sae-mixed"
+	u set "wireless.default_radio$1.key=$6"
+}
+
+mk 0 ra0 2g HT40 "$s2g" "$k2g"
+mk 1 rai0 5g VHT80 "$s5g" "$k5g"
+u commit wireless
+
+exit 0

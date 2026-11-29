@@ -12,6 +12,8 @@
 # plus renamed/new:
 #   pdn  (stock "vlan": PDN index, NOT 802.1Q; 0 = primary, >0 = secondary)
 #   sim  (1|2|3; informational here, SIM switching is done by mt6890-modem)
+#   rat_mode (v3.2.1 G5, optional: 3=4G 15=5G 19=4G/5G 21=3G/4G/5G; applied
+#        with --nw_set_rat before the dial only when it differs from current)
 # New names win; stock names are used when the new ones are absent.
 
 MTKMIPC_LOCK="${MTKMIPC_LOCK:-/var/run/mtkmipc.lock}"
@@ -42,6 +44,7 @@ proto_mtkmipc_init_config() {
 	proto_config_add_int vlan
 	proto_config_add_int pdn
 	proto_config_add_int sim
+	proto_config_add_int rat_mode
 	# stock ql_mipc.sh:43,61 config parity: accepted, unused here
 	proto_config_add_string pincode
 	proto_config_add_int ql_conf
@@ -101,7 +104,7 @@ mtkmipc_cli_locked() {
 mtkmipc_get_options() {
 	json_get_vars apn auth username password iptype roamingtype iaapn iaiptype \
 		iaroamingtype rattype plmn mtu auto_conf retry bearer_bitmask \
-		iabearer_bitmask mode vlan pdn sim metric
+		iabearer_bitmask mode vlan pdn sim metric rat_mode
 
 	[ -z "$pdn" ] && pdn="$vlan"
 	[ -z "$pdn" ] && pdn=0
@@ -166,11 +169,35 @@ mtkmipc_md_exception_wait() {
 	return 0
 }
 
+# v3.2.1 G5: optional UCI rat_mode (3|15|19|21, stock encoding of
+# trigger_set_nw_rat_*.htm / sbin/firstboot:72-73 which forces 21).
+# Apply with --nw_set_rat only when the current mode differs. --nw_get_rat 0
+# prints "Current: <n>" (raw mask) or text for known modes. A failed or
+# timed-out read counts as "different" (the set is idempotent).
+mtkmipc_rat_apply() {
+	local want="$1" cur txt same=0
+	cur="$(mtkmipc_cli_locked --nw_get_rat 0 2>/dev/null | sed -n 's/^[[:space:]]*Current:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)"
+	case "$cur" in
+	*[!0-9]*)
+		case "$want:$cur" in
+		21:3/4/5G | 19:4G/5G | 15:5G | 3:4G) same=1 ;;
+		esac ;;
+	"") ;;
+	*) [ "$cur" = "$want" ] && same=1 ;;
+	esac
+	if [ "$same" = 1 ]; then
+		return 0
+	fi
+	mtkmipc_log "RAT '${cur:-unknown}' -> rat_mode $want (nw_set_rat)"
+	mtkmipc_cli_locked --nw_set_rat "$want" >/dev/null
+	return 0
+}
+
 proto_mtkmipc_setup() {
 	local interface="$1"
 	local apn auth username password iptype roamingtype iaapn iaiptype iaroamingtype
 	local rattype plmn mtu auto_conf retry bearer_bitmask iabearer_bitmask mode
-	local vlan pdn sim metric
+	local vlan pdn sim metric rat_mode
 	local result cid ifname v4_addr v4_mask v4_gw v4_dns1 v4_dns2 v4_mtu
 	local v6_addr v6_prefix v6_gw v6_dns1 v6_dns2 v6_mtu clatd odu_addr odu_dhcp_offset
 	local sim_status tries cmd_args out dns state imei imei_cache
@@ -260,6 +287,12 @@ proto_mtkmipc_setup() {
 		mtkmipc_log "$interface: SIM not ready ($sim_status)"
 		proto_notify_error "$interface" SIM_NOT_INITIALIZED
 		return 1 ;;
+	esac
+
+	case "$rat_mode" in
+	3|15|19|21) mtkmipc_rat_apply "$rat_mode" ;;
+	"") ;;
+	*) mtkmipc_log "$interface: ignoring invalid rat_mode '$rat_mode' (expected 3|15|19|21)" ;;
 	esac
 
 	mtkmipc_cli_locked --check_nw_status >/dev/null

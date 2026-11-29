@@ -25,6 +25,11 @@
 #                   "none" -> prints nothing, else printed verbatim
 #   --at_cmd <AT>  -> "OK"; the AT command itself is in the argv log line
 #                   (v3.2.0 D5 sim_switch port asserts the AT sequence)
+#   MOCK_MIPC_RAT   text after "Current: " in the --nw_get_rat reply
+#                   (default 3/4/5G; v3.2.1 G5); --nw_set_rat -> "OK"
+#   MOCK_MIPC_RAT_HANG  non-empty: only --nw_get_rat hangs (20 s real sleep,
+#                   exec'd so the watchdog kill ends it; pid in
+#                   MOCK_MIPC_HANG_PIDS)
 
 log="${MOCK_MIPC_LOG:-/dev/null}"
 line=
@@ -47,6 +52,14 @@ case "$1" in
 --nw_radio_state_set)
 	echo "OK" ;;
 --at_cmd)
+	echo "OK" ;;
+--nw_get_rat)
+	if [ -n "${MOCK_MIPC_RAT_HANG:-}" ]; then
+		echo "$$" >> "${MOCK_MIPC_HANG_PIDS:-/dev/null}"
+		exec "${MOCK_REAL_SLEEP:-sleep}" 20
+	fi
+	echo "Current: ${MOCK_MIPC_RAT:-3/4/5G}" ;;
+--nw_set_rat)
 	echo "OK" ;;
 --show_sim_status)
 	if [ -n "${MOCK_MIPC_SIM_SEQ:-}" ]; then

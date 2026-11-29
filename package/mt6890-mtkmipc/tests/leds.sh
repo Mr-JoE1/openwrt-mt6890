@@ -1,7 +1,7 @@
 #!/bin/sh
 # Regression test (v3.1.1 item 3): mt6890-leds cellular status LED service.
 # State -> brightness table, 2-poll debounce, MD-down (hung CLI) handling,
-# "never write other nodes", own probe temp file. POSIX sh; no root.
+# "never write other nodes", per-process probe temp file. POSIX sh; no root.
 #
 # The loop body (LEDS_SH) is taken from the real init script and run against
 # a fake sysfs (MT6890_LEDS_SYSFS) for a bounded number of polls
@@ -9,7 +9,9 @@
 # sleeps MOCK_PROBE_REAL real seconds, anything else returns at once),
 # mipc_wan_cli (scripted per poll from MOCK_SEQ, one word per poll; the poll
 # index advances on each --show_sim_status), logger (records).
-# Note: the probe() writes /tmp/.mt6890_leds_g_out (device path) on the host.
+# The probe() writes ${TMPDIR:-/tmp}/.mt6890_leds_g_out.<loop pid> on the host.
+# The `sleep 8` watchdog stub waits for the mock CLI's marker file
+# (MOCK_DONE_DIR/<probe pid>, or hang.<pid>) instead of a fixed real second.
 #
 # Poll words: lte nr roam5 roam4 search notreg unknown mdown regmdown
 #             norat lte5old (rat: earlier line 5G, last line 4G)
@@ -48,7 +50,10 @@ if [ "\$1" = --show_sim_status ]; then
 	echo "\$w" > "\$MOCK_CUR"
 fi
 cur=\$(cat "\$MOCK_CUR" 2>/dev/null)
-hang() { echo "\$\$" >> "$HANG_PIDS"; exec "$REAL_SLEEP" 300; }
+hang() { echo "\$\$" >> "$HANG_PIDS"; : > "\$MOCK_DONE_DIR/hang.\$PPID"; exec "$REAL_SLEEP" 300; }
+# last act on every answering path: tell the stubbed 'sleep 8' watchdog
+# (same parent, the probe subshell) that the answer is in the output file
+mark() { : > "\$MOCK_DONE_DIR/\$PPID"; }
 case "\$1" in
 --show_sim_status)
 	[ "\$cur" = mdown ] && hang
@@ -69,25 +74,49 @@ case "\$1" in
 	lte5old) printf 'Supported: 5G\nCurrent: 4G\n' ;;
 	norat) hang ;;
 	esac ;;
-*) echo "unexpected \$1" >&2; exit 1 ;;
+*) echo "unexpected \$1" >&2; mark; exit 1 ;;
 esac
+mark
 exit 0
 EOF
-cat > "$T/bin/sleep" <<EOF
+# v3.2.2 H3b: sleep stub generator. The 8 s probe watchdog does not sleep a
+# wall-clock second (false under host load: the mock CLI may not have run
+# yet); it polls for the marker the mock CLI leaves (answered: \$PPID, about
+# to hang: hang.\$PPID) and returns then. Ceiling 60 s. The poll interval
+# (sleep 10) returns at once, after running the optional hook.
+mk_sleep_stub() { # mk_sleep_stub [<shell hook run on 'sleep 10'>]
+	hook="${1:-:}"
+	cat > "$T/bin/sleep" <<EOF
 #!/bin/sh
 echo "\$*" >> "\$MOCK_SLEEP_LOG"
-# the 8 s probe window gets 1 s real time (fast stub replies must never be
-# cut off by the watchdog under host load); the poll interval is instant
-[ "\$1" = 8 ] && exec "$REAL_SLEEP" "\${MOCK_PROBE_REAL:-1}"
+[ "\$1" = 10 ] && { $hook; }
+if [ "\$1" = 8 ]; then
+	i=0
+	while [ "\$i" -lt 1200 ]; do
+		if [ -e "\$MOCK_DONE_DIR/\$PPID" ]; then
+			rm -f "\$MOCK_DONE_DIR/\$PPID"; exit 0
+		fi
+		if [ -e "\$MOCK_DONE_DIR/hang.\$PPID" ]; then
+			"$REAL_SLEEP" 0.2
+			rm -f "\$MOCK_DONE_DIR/hang.\$PPID"; exit 0
+		fi
+		"$REAL_SLEEP" 0.05; i=\$((i + 1))
+	done
+fi
 exit 0
 EOF
+	chmod +x "$T/bin/sleep"
+}
+mk_sleep_stub
 cat > "$T/bin/logger" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$MOCK_LOGGER_LOG"
 exit 0
 EOF
-chmod +x "$T/bin/mipc_wan_cli" "$T/bin/sleep" "$T/bin/logger"
+chmod +x "$T/bin/mipc_wan_cli" "$T/bin/logger"
 
+mkdir -p "$T/done"
+export MOCK_DONE_DIR="$T/done"
 export MOCK_MIPC_LOG="$T/argv.log" MOCK_LOGGER_LOG="$T/logger.log"
 export MOCK_SLEEP_LOG="$T/sleep.log" MOCK_CALLS="$T/calls" MOCK_CUR="$T/cur"
 SYS="$T/sys"
@@ -110,8 +139,10 @@ R4="led9502:red:cellular-stat"; R5="led9507:red:nr-rssi"
 # nodes with no visible light / wifi / other functions: must never be written
 OTHERS="led9501:red:sim led9504:red:cellular-data led9505:red:cellular-rat \
 led9509:blue:nr-rssi led9510:red:lte-rssi led9512:blue:lte-rssi \
-led9513:red:power led9515:blue:power led9515:red:wifi-led \
-led9516:green:wifi-led led9517:blue:wifi-led"
+led9513:red:power led9515:blue:power"
+# v3.2.1 G6: the wifi-led nodes are now driven (see section L6)
+WR="led9515:red:wifi-led"; WG="led9516:green:wifi-led"; WB="led9517:blue:wifi-led"
+NET="$T/net"
 
 mknode() { # mknode <name> <brightness> <max>
 	mkdir -p "$SYS/$1"
@@ -124,12 +155,14 @@ reset() {
 	for n in $OTHERS; do mknode "$n" 7 1; done
 	: > "$MOCK_MIPC_LOG"; : > "$MOCK_LOGGER_LOG"; : > "$MOCK_SLEEP_LOG"
 	: > "$HANG_PIDS"; echo 0 > "$MOCK_CALLS"; : > "$MOCK_CUR"
+	rm -rf "$MOCK_DONE_DIR"; mkdir -p "$MOCK_DONE_DIR"
 }
 br() { cat "$SYS/$1/brightness"; }
 leds() { echo "$(br $PWR)$(br $G4)$(br $G5)$(br $R4)$(br $R5)"; } # pwr 4G 5G 4R 5R
 run_leds() { # run_leds <polls> <seq words...>; sets rc
 	p="$1"; shift
 	( PATH="$T/bin:$PATH" MOCK_SEQ="$*" MT6890_LEDS_SYSFS="$SYS" \
+	  MT6890_LEDS_NET="$NET" \
 	  MT6890_LEDS_LOCK="$T/leds.lock" MT6890_LEDS_PIDFILE="$T/leds.pid" \
 	  MT6890_LEDS_POLLS="$p" timeout 120 $SH -c "$BODY" ) > "$T/out" 2> "$T/err"
 	rc=$?
@@ -143,10 +176,12 @@ others_untouched() {
 # --- L0. extract the loop body + check the procd wiring / watchdog ---
 BODY="$($SH -c ". '$INIT'; printf '%s' \"\$LEDS_SH\"")"
 check "leds: LEDS_SH defined" [ -n "$BODY" ]
+check "leds: per-process probe temp file name" \
+	eval "printf '%s' \"\$BODY\" | grep -qF 'g_out=\"\${TMPDIR:-/tmp}/.mt6890_leds_g_out.\$\$\"'"
 check "leds: 8 s probe watchdog (own temp file)" \
-	eval "printf '%s' \"\$BODY\" | grep -qF '( \"\$@\" >/tmp/.mt6890_leds_g_out 2>&1 & gp=\$!; sleep 8; kill \$gp >/dev/null 2>&1'"
+	eval "printf '%s' \"\$BODY\" | grep -qF '( \"\$@\" >\"\$g_out\" 2>&1 & gp=\$!; sleep 8; kill \$gp >/dev/null 2>&1'"
 check "leds: probe reads its own temp file" \
-	eval "printf '%s' \"\$BODY\" | grep -qF 'out=\$(cat /tmp/.mt6890_leds_g_out 2>/dev/null)'"
+	eval "printf '%s' \"\$BODY\" | grep -qF 'out=\$(cat \"\$g_out\" 2>/dev/null)'"
 check "leds: never the shared /tmp/.g_out (apn runs concurrently)" \
 	eval "! grep -v '^[[:space:]]*#' '$INIT' | grep -qF '/tmp/.g_out'"
 check "leds: every mipc_wan_cli call via probe" \
@@ -369,6 +404,113 @@ if command -v pgrep >/dev/null 2>&1 && command -v flock >/dev/null 2>&1 && \
 else
 	bad "single/stop: host pgrep/flock/setsid missing"
 fi
+
+# --- L6. v3.2.1 G6 / v3.2.2 H3 (#8): Wi-Fi LED follows carrier ---
+# Real mt_wifi shape: <if>/operstate is "unknown" ALWAYS, <if>/carrier is 1
+# while the AP beacons (0 otherwise), <if>/flags carries IFF_UP (0x1).
+# mocked sysfs: $NET/<if>/{operstate,carrier,flags} + led951{5,6,7} nodes
+wifi_reset() { # wifi_reset <ra0 carrier|-|none> <rai0 carrier|-|none>
+	# "-" = netdev absent; "none" = netdev present, carrier file missing
+	reset; rm -rf "$NET"; mkdir -p "$NET"
+	for pair in "ra0 $1" "rai0 $2"; do
+		set -- $pair
+		[ "$2" = - ] && continue
+		mkdir -p "$NET/$1"; echo unknown > "$NET/$1/operstate"
+		echo 0x1003 > "$NET/$1/flags"
+		[ "$2" = none ] || echo "$2" > "$NET/$1/carrier"
+	done
+	mknode "$WR" 9 255; mknode "$WG" 9 255; mknode "$WB" 9 255
+}
+wleds() { echo "$(br "$WR") $(br "$WG") $(br "$WB")"; } # red green blue
+
+wifi_reset 1 0
+run_leds 2 lte lte
+check "wifi: ra0 carrier 1 -> rc 0" [ "$rc" -eq 0 ]
+check "wifi: ra0 carrier 1 -> green 255, red/blue 0" [ "$(wleds)" = "0 255 0" ]
+check "wifi: cellular LEDs unaffected" [ "$(leds)" = 11000 ]
+check "wifi: other nodes untouched" others_untouched
+
+wifi_reset 0 0
+run_leds 2 lte lte
+check "wifi: both carrier 0 -> green 0, red/blue 0" [ "$(wleds)" = "0 0 0" ]
+
+wifi_reset 0 1
+run_leds 2 lte lte
+check "wifi: rai0 carrier 1 only -> green 255" [ "$(wleds)" = "0 255 0" ]
+
+wifi_reset 1 1
+run_leds 2 lte lte
+check "wifi: both carrier 1 -> green 255" [ "$(wleds)" = "0 255 0" ]
+
+# operstate is ignored: up + carrier 0 stays off, unknown + carrier 1 is on
+wifi_reset 0 0
+echo up > "$NET/ra0/operstate"; echo up > "$NET/rai0/operstate"
+run_leds 2 lte lte
+check "wifi: operstate=up but carrier=0 -> green 0 (operstate ignored)" [ "$(wleds)" = "0 0 0" ]
+wifi_reset 1 -
+check "wifi: fixture operstate is unknown (real driver)" [ "$(cat "$NET/ra0/operstate")" = unknown ]
+run_leds 2 lte lte
+check "wifi: operstate=unknown + carrier=1 -> green 255" [ "$(wleds)" = "0 255 0" ]
+
+# carrier unreadable -> flags bit 0 (IFF_UP) decides
+wifi_reset none -
+echo 0x1003 > "$NET/ra0/flags"
+run_leds 2 lte lte
+check "wifi: carrier missing, flags=0x1003 -> green 255" [ "$(wleds)" = "0 255 0" ]
+wifi_reset none -
+echo 0x1002 > "$NET/ra0/flags"
+run_leds 2 lte lte
+check "wifi: carrier missing, flags=0x1002 -> green 0" [ "$(wleds)" = "0 0 0" ]
+wifi_reset - none
+echo 0x1003 > "$NET/rai0/flags"
+run_leds 2 lte lte
+check "wifi: rai0 carrier missing, flags=0x1003 -> green 255" [ "$(wleds)" = "0 255 0" ]
+wifi_reset none -
+rm -f "$NET/ra0/flags"
+run_leds 2 lte lte
+check "wifi: carrier and flags missing -> green 0" [ "$(wleds)" = "0 0 0" ]
+wifi_reset none -
+echo garbage > "$NET/ra0/flags"
+run_leds 2 lte lte
+check "wifi: carrier missing, garbage flags -> green 0, rc 0" [ "$rc" -eq 0 ] && [ "$(wleds)" = "0 0 0" ]
+# a readable carrier wins over flags (flags UP but carrier 0 -> off)
+wifi_reset 0 -
+echo 0x1003 > "$NET/ra0/flags"
+run_leds 2 lte lte
+check "wifi: carrier 0 beats flags UP -> green 0" [ "$(wleds)" = "0 0 0" ]
+
+wifi_reset - -
+run_leds 2 lte lte
+check "wifi: netdevs absent -> rc 0" [ "$rc" -eq 0 ]
+check "wifi: netdevs absent -> green 0" [ "$(wleds)" = "0 0 0" ]
+check "wifi: netdevs absent -> cellular LEDs still driven" [ "$(leds)" = 11000 ]
+
+wifi_reset 1 -
+rm -rf "$SYS/$WR" "$SYS/$WG" "$SYS/$WB"
+run_leds 2 lte lte
+check "wifi: led nodes absent -> rc 0" [ "$rc" -eq 0 ]
+check "wifi: led nodes absent -> not created" [ ! -e "$SYS/$WG" ]
+check "wifi: led nodes absent -> cellular LEDs still driven" [ "$(leds)" = 11000 ]
+
+# red/blue forced to 0 once at start; green written only on change
+wifi_reset 1 -
+echo 1 > "$SYS/$WR/brightness"; echo 1 > "$SYS/$WB/brightness"
+run_leds 1 lte
+check "wifi: red/blue forced to 0 at start" [ "$(br "$WR")$(br "$WB")" = 00 ]
+wifi_reset 1 -
+# make the green node a counter-free probe: a rewrite resets it to 255, so
+# poke a marker in between via a stub sleep hook (the poll interval sleep
+# runs between polls)
+mk_sleep_stub "echo 77 > \"$SYS/$WG/brightness\""
+run_leds 3 lte lte lte
+check "wifi: unchanged state not rewritten (no sysfs spam)" [ "$(br "$WG")" = 77 ]
+# state change is written: ra0 carrier drops between polls
+wifi_reset 1 -
+mk_sleep_stub "echo 0 > \"$NET/ra0/carrier\""
+run_leds 2 lte lte
+check "wifi: carrier 1->0 between polls -> green 0" [ "$(br "$WG")" = 0 ]
+check "wifi: init script documents stock behaviour" has "$INIT" "solid green"
+check "wifi: init script never reads operstate" eval "! grep -v '^[[:space:]]*#' '$INIT' | grep -qF operstate"
 
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

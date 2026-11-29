@@ -41,6 +41,7 @@ define Package/mt6890-luci-footer/install
 	$(INSTALL_DATA) ./files/usr/share/ucode/template/themes/argon/footer.ut \
 		$(1)/usr/share/ucode/luci/template/themes/argon/
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/95-mt6890-uhttpd-https $(1)/etc/uci-defaults/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/96-mt6890-luci-redirect $(1)/etc/uci-defaults/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/97-mt6890-luci-theme $(1)/etc/uci-defaults/
 endef

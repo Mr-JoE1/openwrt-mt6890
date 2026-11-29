@@ -1,0 +1,16 @@
+--- a/htdocs/luci-static/resources/view/network/wireless.js
++++ b/htdocs/luci-static/resources/view/network/wireless.js
+@@ -1459,6 +1459,13 @@
+ 					crypto_modes.push(['wep-open',   _('WEP Open System'),        11]);
+ 					crypto_modes.push(['wep-shared', _('WEP Shared Key'),         10]);
+ 				}
++				else if (hwtype == 'mtwifi') {
++					// vendor AuthMode set mapped by mtwifi.sh: WPA2PSK, WPA3PSK, WPA2PSKWPA3PSK, WPAPSKWPA2PSK
++					crypto_modes.push(['psk2',      'WPA2-PSK',                    35]);
++					crypto_modes.push(['sae',       'WPA3-SAE',                    31]);
++					crypto_modes.push(['sae-mixed', 'WPA2-PSK/WPA3-SAE Mixed Mode', 30]);
++					crypto_modes.push(['psk-mixed', 'WPA-PSK/WPA2-PSK Mixed Mode', 22]);
++				}
+ 
+ 				crypto_modes.push(['none',       _('No Encryption'),   0]);
+ 

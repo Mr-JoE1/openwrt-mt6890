@@ -1,0 +1,13 @@
+{
+  "admin/status/cellular": {
+    "title": "Cellular",
+    "order": 25,
+    "action": {
+      "type": "view",
+      "path": "mt6890/status"
+    },
+    "depends": {
+      "acl": [ "luci-app-mt6890" ]
+    }
+  }
+}

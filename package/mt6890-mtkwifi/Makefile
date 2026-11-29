@@ -56,6 +56,12 @@ define Package/mt6890-mtkwifi/install
 	$(INSTALL_DATA) ./files/lib/wifi/luci/util.lua $(1)/lib/wifi/luci/
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/wireless $(1)/etc/config/
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/50-mt6890-wifi-defaults $(1)/etc/uci-defaults/
+	$(INSTALL_DIR) $(1)/usr/share/mt6890-wifi
+	$(INSTALL_DATA) ./files/usr/share/mt6890-wifi/channels5 $(1)/usr/share/mt6890-wifi/
+	$(INSTALL_DATA) ./files/usr/share/mt6890-wifi/channels2 $(1)/usr/share/mt6890-wifi/
+	$(INSTALL_DATA) ./files/usr/share/mt6890-wifi/regions $(1)/usr/share/mt6890-wifi/
 endef
 
 $(eval $(call BuildPackage,mt6890-mtkwifi))

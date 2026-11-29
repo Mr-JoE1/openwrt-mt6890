@@ -1,0 +1,232 @@
+#!/bin/sh
+# rpcd exec plugin for luci-app-mt6890 (Status > Cellular), DWR-2000M / MT6890.
+# Protocol as luci.example (feeds/luci/applications/luci-app-example):
+#   luci.mt6890 list             -> {"status":{}}
+#   luci.mt6890 call status      -> one JSON object (stdin is ignored)
+# NOT IN STOCK: stock has its own web UI.
+#
+# Every mipc_wan_cli call runs under an 8 s watchdog (same pattern as
+# mtkmipc_cli in lib/netifd/proto/mtkmipc.sh). mipc_wan_cli is never run bare
+# (it segfaults): each call is one option plus its argument. A watchdog
+# timeout marks the modem dead and the remaining calls are skipped; a 20 s
+# budget caps the whole status call. The JSON is cached 10 s.
+# POSIX sh / busybox ash.
+
+CACHE="${MT6890_STATUS_CACHE:-/tmp/mt6890-status.json}"
+CACHE_TTL=10
+CLI_TIMEOUT=8
+BUDGET=20
+REL="${MT6890_RELEASE:-/etc/mt6890_release}"
+OWRT_REL="${MT6890_OPENWRT_RELEASE:-/etc/openwrt_release}"
+
+# --- JSON helpers ---------------------------------------------------------
+jesc() { # stdin -> stdout, escaped for a JSON string body
+	tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+jstr() { # <key> <value>: string, "n/a" when empty
+	local v="$2"
+	[ -n "$v" ] || v="n/a"
+	printf '"%s":"%s"' "$1" "$(printf '%s' "$v" | jesc)"
+}
+jstrn() { # <key> <value>: string, null when empty
+	if [ -n "$2" ]; then
+		printf '"%s":"%s"' "$1" "$(printf '%s' "$2" | jesc)"
+	else
+		printf '"%s":null' "$1"
+	fi
+}
+jnum() { # <key> <value>: integer, null when empty/not numeric
+	case "$2" in
+	''|-|*[!0-9-]*|?*-*) printf '"%s":null' "$1" ;;
+	*) printf '"%s":%s' "$1" "$2" ;;
+	esac
+}
+jbool() { # <key> <true|false|other>
+	case "$2" in
+	true|false) printf '"%s":%s' "$1" "$2" ;;
+	*) printf '"%s":null' "$1" ;;
+	esac
+}
+
+# --- watchdog'd CLI call --------------------------------------------------
+DEAD=0
+OUT=
+START="$(date +%s)"
+if sleep 0.1 2>/dev/null; then TICK=0.2 TICKS=$((CLI_TIMEOUT * 5)); else TICK=1 TICKS=$CLI_TIMEOUT; fi
+
+# cli <mipc_wan_cli args...>: stdout of the call lands in $OUT (not a
+# subshell, so DEAD survives). Returns 1 when skipped, timed out or failed.
+cli() {
+	local pid i=0 now
+	OUT=
+	[ "$DEAD" = 0 ] || return 1
+	now="$(date +%s)"
+	[ $((now - START)) -lt "$BUDGET" ] || return 1
+	: > "$WORK/out"
+	mipc_wan_cli "$@" > "$WORK/out" 2>/dev/null < /dev/null &
+	pid=$!
+	while kill -0 "$pid" 2>/dev/null; do
+		i=$((i + 1))
+		if [ "$i" -ge "$TICKS" ]; then
+			kill "$pid" 2>/dev/null
+			wait "$pid" 2>/dev/null
+			DEAD=1
+			return 1
+		fi
+		sleep "$TICK"
+	done
+	wait "$pid" 2>/dev/null || return 1
+	OUT="$(cat "$WORK/out")"
+	return 0
+}
+
+pick() { # <sed-regex with one \(group\)>: first match from $OUT
+	printf '%s\n' "$OUT" | sed -n "s/.*$1.*/\1/p" | head -n1
+}
+
+jkey() { # <key> <flat-json>: scalar value of "key" (string or number)
+	printf '%s' "$2" | tr '\n' ' ' | \
+		sed -n "s/.*\"$1\" *: *\"\{0,1\}\([^\",}]*\).*/\1/p" | head -n1
+}
+
+# --- status ---------------------------------------------------------------
+build_status() {
+	local port_version openwrt_release boot_slot hostname
+	local sim registration plmn act actcode rat_mode imei radio
+	local wanjson wan_up wan_ipv4 bearer_iface apn gateway dns d1 d2 dcj
+	local sig rsrp rsrq snr cqi rat cops
+
+	port_version="$(sed -n 's/^MT6890_PORT_VERSION=//p' "$REL" 2>/dev/null | head -n1)"
+	openwrt_release="$( . "$OWRT_REL" 2>/dev/null; printf '%s' "$DISTRIB_DESCRIPTION" )"
+	boot_slot="$(mt6890-bootctl status 2>/dev/null | sed -n 's/^booted=//p' | head -n1)"
+	hostname="$(cat /proc/sys/kernel/hostname 2>/dev/null)"
+	[ -n "$hostname" ] || hostname="$(hostname 2>/dev/null)"
+
+	sim= registration= plmn= act= rat_mode= imei= radio=
+	cli --show_register_status && registration="$(pick '.*MIPC_NW_REGISTER_STATE_\([A-Za-z0-9_]*\)')"
+	cli --show_sim_status && sim="$(pick '.*MIPC_SIM_STATUS_\([A-Za-z0-9_]*\)')"
+	cli --nw_get_rat 0 && rat_mode="$(pick '.*Current: *\([^[:space:]]*\)')"
+	cli --get_imei 0 && imei="$(printf '%s\n' "$OUT" | grep -Eo '[0-9]{15}' | head -n1)"
+	cli --nw_radio_state_get 0 && radio="$(pick '.*MIPC_NW_RADIO_STATE_\([A-Za-z0-9_]*\)')"
+	# +COPS: <mode>,<format>,"<plmn>",<AcT>
+	if cli --at_cmd_old 'AT+COPS?'; then
+		cops="$(printf '%s\n' "$OUT" | sed -n 's/.*+COPS: *//p' | head -n1 | tr -d '\r"')"
+		plmn="$(printf '%s' "$cops" | cut -d, -f3)"
+		actcode="$(printf '%s' "$cops" | cut -d, -f4 | tr -d '[:space:]')"
+		case "$actcode" in
+		7) act=LTE ;;
+		11) act=NR-NSA ;;
+		13) act=NR-SA ;;
+		[0-9]*) act=unknown ;;
+		esac
+	fi
+
+	apn= bearer_iface= gateway= dns=
+	if cli --data_call_get 0; then
+		dcj="$OUT"
+		apn="$(jkey APN "$dcj")"
+		bearer_iface="$(jkey iface "$dcj")"
+		gateway="$(jkey v4_gw "$dcj")"
+		d1="$(jkey v4_dns1 "$dcj")"
+		d2="$(jkey v4_dns2 "$dcj")"
+		for d in "$d1" "$d2"; do
+			case "$d" in ''|0.0.0.0) ;; *) dns="${dns:+$dns }$d" ;; esac
+		done
+	fi
+
+	wan_up= wan_ipv4=
+	wanjson="$(ubus -t 3 call network.interface.wan status 2>/dev/null)"
+	if [ -n "$wanjson" ]; then
+		wan_up="$(printf '%s' "$wanjson" | jsonfilter -e '@.up' 2>/dev/null | head -n1)"
+		wan_ipv4="$(printf '%s' "$wanjson" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | head -n1)"
+	fi
+
+	# Signal: last hlos_nw_fill_signal_info_ind in the system log. Two formats:
+	#   LTE: `...ind:2486, ss_rsrp 102,ss_rsrq 12,rssnr 45, cqi 11`
+	#   NR:  `...ind:2526, NR ss_rssi 16,ss_rsrq 12  ss_rsrp 92,ss_sinrs 10`
+	# rsrp/rsrq are logged as magnitudes (rsrp 102 = -102 dBm), so they are
+	# negated unless already signed; rssnr/ss_sinrs are signed as printed.
+	# NR: snr = ss_sinrs, cqi = null. LTE: snr = rssnr, cqi = cqi.
+	# Unparsable -> everything null. No MIPC call.
+	sig="$(logread 2>/dev/null | grep hlos_nw_fill_signal_info_ind | tail -n1)"
+	sigval() { printf '%s\n' "$sig" | sed -n "s/.*$1 *\(-\{0,1\}[0-9][0-9]*\).*/\1/p" | head -n1; }
+	rat= snr= cqi=
+	rsrp="$(sigval ss_rsrp)"; rsrq="$(sigval ss_rsrq)"
+	case "$sig" in
+	*" NR "*|*ss_sinrs*) rat=NR; snr="$(sigval ss_sinrs)" ;;
+	*) rat=LTE; snr="$(sigval rssnr)"; cqi="$(sigval cqi)" ;;
+	esac
+	case "$rsrp" in ''|-*|0) ;; *) rsrp="-$rsrp" ;; esac
+	case "$rsrq" in ''|-*|0) ;; *) rsrq="-$rsrq" ;; esac
+	[ -n "$rsrp$rsrq$snr$cqi" ] || rat=
+
+	printf '{'
+	jstr port_version "$port_version"; printf ','
+	jstr openwrt_release "$openwrt_release"; printf ','
+	jstr boot_slot "$boot_slot"; printf ','
+	jstr hostname "$hostname"; printf ','
+	jstr sim "$sim"; printf ','
+	jstr registration "$registration"; printf ','
+	jstr operator_plmn "$plmn"; printf ','
+	jstr act "$act"; printf ','
+	jstr rat_mode "$rat_mode"; printf ','
+	jstr imei "$imei"; printf ','
+	jstr radio "$radio"; printf ','
+	jbool wan_up "$wan_up"; printf ','
+	jstr wan_ipv4 "$wan_ipv4"; printf ','
+	jstr bearer_iface "$bearer_iface"; printf ','
+	jstr apn "$apn"; printf ','
+	jstr gateway "$gateway"; printf ','
+	jstr dns "$dns"; printf ','
+	printf '"signal":{'
+	jnum rsrp "$rsrp"; printf ','
+	jnum rsrq "$rsrq"; printf ','
+	jnum snr "$snr"; printf ','
+	jnum cqi "$cqi"; printf ','
+	jstrn rat "$rat"
+	printf '}}\n'
+}
+
+cache_fresh() {
+	local m now
+	[ -s "$CACHE" ] && [ ! -L "$CACHE" ] || return 1
+	m="$(stat -c %Y "$CACHE" 2>/dev/null)" || return 1
+	now="$(date +%s)"
+	case "$m$now" in *[!0-9]*|'') return 1 ;; esac
+	[ $((now - m)) -ge 0 ] && [ $((now - m)) -lt "$CACHE_TTL" ]
+}
+
+method_status() {
+	if cache_fresh; then
+		cat "$CACHE"
+		return 0
+	fi
+	WORK="$(mktemp -d /tmp/mt6890-status.XXXXXX 2>/dev/null)" || WORK="/tmp/mt6890-status.$$" 
+	mkdir -p "$WORK" 2>/dev/null
+	trap 'rm -rf "$WORK"' EXIT
+	build_status > "$WORK/json"
+	cat "$WORK/json"
+	# atomic replace (mv replaces a planted symlink rather than following it)
+	cp "$WORK/json" "$CACHE.$$" 2>/dev/null && mv -f "$CACHE.$$" "$CACHE" 2>/dev/null
+	rm -f "$CACHE.$$"
+	return 0
+}
+
+case "$1" in
+list)
+	printf '{"status":{}}\n'
+	;;
+call)
+	case "$2" in
+	status) method_status ;;
+	*)
+		printf '{"error":"Method not found"}\n'
+		exit 1
+		;;
+	esac
+	;;
+*)
+	echo "usage: ${0##*/} list | call status" >&2
+	exit 2
+	;;
+esac

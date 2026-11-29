@@ -1,0 +1,15 @@
+#!/bin/sh
+# v3.2.1 G3: HTTPS needs /etc/uhttpd.crt and /etc/uhttpd.key as FILES.
+# The image ships neither; uhttpd.init generates them at first start when
+# px5g is installed (DEFAULT_PACKAGES). NOT IN STOCK (stock serves http only).
+# A v3.1.1 device without px5g was observed with a directory at
+# /etc/uhttpd.crt (cause not traced); a directory there blocks generation, so
+# remove one if present. Also pin the uci cert/key paths (idempotent; kept
+# configs may lack them).
+for f in /etc/uhttpd.crt /etc/uhttpd.key; do
+	[ -d "$f" ] && rm -rf "$f"
+done
+uci -q set uhttpd.main.cert='/etc/uhttpd.crt'
+uci -q set uhttpd.main.key='/etc/uhttpd.key'
+uci -q commit uhttpd
+exit 0

@@ -1,0 +1,12 @@
+{
+  "luci-app-mt6890": {
+    "description": "Grant access to the MT6890 cellular status RPC",
+    "read": {
+      "ubus": {
+        "luci.mt6890": [
+          "status"
+        ]
+      }
+    }
+  }
+}

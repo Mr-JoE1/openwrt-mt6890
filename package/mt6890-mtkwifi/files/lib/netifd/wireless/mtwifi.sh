@@ -9,9 +9,16 @@
 #     /etc/wireless/l1profile.dat (INDEXn_profile_path), written with the
 #     stock `datconf -f <dat> set KEY VAL` (as stock lib/wifi/mt7615e.lua:160
 #     and mtkwifi.save_profile, mtkwifi.lua:218-231 via datconf:merge);
-#   * the interface is (re)started with the stock `/sbin/wifi down|up
-#     <devname>` where devname = INDEX.mainidx.subidx (l1dat_parser.lua:267),
-#     which dispatches to mt7615e_down/mt7615e_up (sbin/wifi:131-139).
+#   * the profile is (re)loaded by bouncing the WHOLE card with the stock
+#     `/sbin/wifi down; /sbin/wifi up` (no devname; mt7615e_down/mt7615e_up,
+#     sbin/wifi:131-139). v3.2.2 H1b: on this DBDC driver a per-band
+#     `wifi down|up <devname>` (devname = INDEX.mainidx.subidx,
+#     l1dat_parser.lua:267) does NOT reload the .dat: the driver kept
+#     beaconing the factory profile. v3.2.2 H1c: the live SSID is read back
+#     with `iwinfo <if> info` and, only if wrong, re-applied with
+#     `iwpriv <if> set SSID=<ssid>` (SSID1 is a .dat key; the driver rejects
+#     `iwpriv set SSID1=` with "Invalid argument"). The vendor
+#     lib/wifi/mt7615e.lua uses `iwpriv <if> set Key=Val` for Channel/ApCli*).
 #
 # netifd calls:  mtwifi.sh '' dump | mtwifi.sh mtwifi setup|teardown <dev> <json>
 # extra (CLI):   mtwifi.sh detect | mtwifi.sh status
@@ -20,6 +27,8 @@ MTWIFI_L1PROFILE="${MTWIFI_L1PROFILE:-/etc/wireless/l1profile.dat}"
 MTWIFI_SYSNET="${MTWIFI_SYSNET:-/sys/class/net}"
 MTWIFI_WIFI="${MTWIFI_WIFI:-/sbin/wifi}"
 MTWIFI_DATCONF="${MTWIFI_DATCONF:-datconf}"
+MTWIFI_IWPRIV="${MTWIFI_IWPRIV:-iwpriv}"
+MTWIFI_IWINFO="${MTWIFI_IWINFO:-iwinfo}"
 
 # ---------------------------------------------------------------- helpers
 # l1profile value of INDEX0_<key> (single MT7915D card on this board)
@@ -199,6 +208,7 @@ mtwifi_setup_vif() {
 	fi
 
 	mtwifi_add "SSID$m_j" "$ssid"
+	[ "$m_j" -ne 1 ] || m_ssid1="$ssid"
 	m_authl="$(token_set "$m_authl" "$m_j" "$m_auth")"
 	m_encl="$(token_set "$m_encl" "$m_j" "$m_enc")"
 	m_hidel="$(token_set "$m_hidel" "$m_j" "${hidden:-0}")"
@@ -207,6 +217,159 @@ mtwifi_setup_vif() {
 	# vif naming: mtkwifi.__setup_vifs, mtkwifi.lua:1105-1106
 	if [ "$m_j" -eq 1 ]; then vifname="$r_ifname"; else vifname="$r_ext$((m_j - 1))"; fi
 	m_vifs="$m_vifs $name=$vifname"
+}
+
+# v3.2.2 H1. Stock never races: /etc/init.d/network brings the card up once
+# (stock-root/etc/init.d/network:33/46, `/sbin/wifi reload_legacy`). Here two
+# netifd setups share the card, so take an flock on fd 9, bounce, wait for
+# carrier, verify the .dat, release. fd 9 is closed for children so a daemon
+# started by /sbin/wifi cannot keep the lock after we return.
+mtwifi_lock() {
+	local lock="${MTWIFI_LOCK:-/var/lock/mtwifi.lock}"
+	mkdir -p "$(dirname "$lock")" 2>/dev/null
+	exec 9>"$lock"
+	flock -w 60 9 || { exec 9>&-; return 1; }
+}
+
+mtwifi_unlock() { exec 9>&-; }
+
+# interface is up: carrier==1 (mt_wifi beaconing); IFF_UP flag only when the
+# carrier file is unreadable (operstate is useless: always "unknown")
+mtwifi_if_up() {
+	local c
+	if c=$(cat "$MTWIFI_SYSNET/$1/carrier" 2>/dev/null) && [ -n "$c" ]; then
+		[ "$c" = 1 ]
+		return
+	fi
+	[ "$(radio_state "$1")" = up ]
+}
+
+mtwifi_wait_up() { # <ifname>: poll 1 s steps up to MTWIFI_UP_WAIT
+	# default 25 s: a whole-card reload was observed to take up to ~15 s on hardware
+	# non-zero both when the ifname never appears and when carrier != 1
+	local n=0 w="${MTWIFI_UP_WAIT:-25}"
+	while [ ! -e "$MTWIFI_SYSNET/$1" ] || ! mtwifi_if_up "$1"; do
+		[ "$n" -lt "$w" ] || return 1
+		sleep 1
+		n=$((n + 1))
+	done
+}
+
+# v3.2.2 H1b. Hardware: on this DBDC driver a per-band `wifi down|up <devname>`
+# does NOT reload the profile (the factory 5 GHz profile kept beaconing); only
+# a whole-card `wifi down; wifi up` does. The card is therefore reloaded once
+# per boot (marker file), not once per radio.
+mtwifi_marker() { echo "${MTWIFI_STATE:-/var/run/mtwifi}/card-applied"; }
+
+# true when the card must be reloaded: marker absent, or older than the .dat
+# of ANY radio in the l1profile
+mtwifi_card_stale() {
+	local m n i d
+	m="$(mtwifi_marker)"
+	[ -e "$m" ] || return 0
+	n=$(radio_count)
+	i=1
+	while [ "$i" -le "$n" ]; do
+		d="$(tok "$(l1_get profile_path)" "$i")"
+		[ -z "$d" ] || [ ! -e "$d" ] || [ ! "$d" -nt "$m" ] || return 0
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# whole-card reload (stock /sbin/wifi, no devname: sbin/wifi:131-139). The
+# marker is stamped BEFORE the bounce: a .dat written while the card is
+# reloading is then newer than the marker and forces another reload, while
+# every write that preceded the reload is covered by it. Removed on failure.
+mtwifi_reload_card() {
+	local m
+	m="$(mtwifi_marker)"
+	mkdir -p "$(dirname "$m")" 2>/dev/null
+	: > "$m"
+	"$MTWIFI_WIFI" down 9>&-
+	"$MTWIFI_WIFI" up 9>&-
+}
+
+# live SSID apply (iwpriv <if> set Key=Val, as vendor lib/wifi/mt7615e.lua):
+# one argv word, so no shell quoting/escaping of the SSID is needed. The key
+# is SSID (SSID1 is a .dat key and is rejected by the driver, rc 255).
+mtwifi_live_ssid() {
+	"$MTWIFI_IWPRIV" "$r_ifname" set "SSID=$m_ssid1" 9>&-
+}
+
+# live ESSID beaconed by the driver: first line of `iwinfo <if> info` is
+# `<if>  ESSID: "<essid>"`; prints the bare ESSID (may contain spaces).
+# Returns 1 (prints nothing) when iwinfo is absent or has no ESSID line.
+mtwifi_live_ssid_get() {
+	local line
+	line="$("$MTWIFI_IWINFO" "$r_ifname" info 9>&- 2>/dev/null | head -n1)"
+	case "$line" in
+	*'ESSID: "'*) ;;
+	*) return 1 ;;
+	esac
+	printf '%s\n' "$line" | sed -e 's/^.*ESSID: "//' -e 's/"[[:space:]]*$//'
+}
+
+# sets m_err on failure; the lock is always released before returning
+mtwifi_apply() {
+	local k v cur live
+	# 1. profile, written BEFORE taking the lock so that every radio's write
+	#    precedes the (single) reload: only keys whose value changes are
+	#    written, so an unchanged .dat keeps its mtime and triggers no reload
+	printf '%s' "$m_set" | while IFS='	' read -r k v; do
+		[ -n "$k" ] || continue
+		cur="$(dat_get "$r_dat" "$k")"
+		[ "$cur" != "$v" ] || continue
+		"$MTWIFI_DATCONF" -f "$r_dat" set "$k" "$v" 9>&- || echo "mtwifi: datconf set $k failed"
+	done
+	mtwifi_lock || { m_err=DRIVER_BUSY; return 1; }
+	# 2. whole-card reload, once: the other radio's setup may already have
+	#    reloaded the card with this .dat (all writes precede any reload)
+	if mtwifi_card_stale; then
+		mtwifi_reload_card
+	fi
+	# 3. carrier on this radio
+	if ! mtwifi_wait_up "$r_ifname"; then
+		rm -f "$(mtwifi_marker)"
+		mtwifi_unlock
+		if [ ! -e "$MTWIFI_SYSNET/$r_ifname" ]; then
+			echo "mtwifi: $r_ifname did not appear within ${MTWIFI_UP_WAIT:-25}s"
+			m_err=IFNAME_MISSING; return 1
+		fi
+		echo "mtwifi: $r_ifname has no carrier after ${MTWIFI_UP_WAIT:-25}s"
+		m_err=DRIVER_BUSY; return 1
+	fi
+	# 4. verify the LIVE driver state (v3.2.2 H1c): the ESSID iwinfo reports
+	#    must be the configured one; only if it is not, apply it with
+	#    `iwpriv set SSID=` and read it back. No iwinfo -> trust the iwpriv rc.
+	if live="$(mtwifi_live_ssid_get)"; then
+		if [ "$live" != "$m_ssid1" ]; then
+			mtwifi_live_ssid
+			sleep 2
+			live="$(mtwifi_live_ssid_get)"
+			if [ "$live" != "$m_ssid1" ]; then
+				rm -f "$(mtwifi_marker)"
+				mtwifi_unlock
+				echo "mtwifi: $r_ifname beacons '$live' not '$m_ssid1'"
+				m_err=PROFILE_NOT_APPLIED; return 1
+			fi
+		fi
+	else
+		echo "mtwifi: iwinfo unavailable, trusting iwpriv rc"
+		if ! mtwifi_live_ssid; then
+			rm -f "$(mtwifi_marker)"
+			mtwifi_unlock
+			echo "mtwifi: iwpriv $r_ifname set SSID=$m_ssid1 failed"
+			m_err=PROFILE_NOT_APPLIED; return 1
+		fi
+	fi
+	if [ "$(dat_get "$r_dat" SSID1)" != "$m_ssid1" ]; then
+		rm -f "$(mtwifi_marker)"
+		mtwifi_unlock
+		echo "mtwifi: $r_dat does not hold SSID1=$m_ssid1"
+		m_err=PROFILE_NOT_APPLIED; return 1
+	fi
+	mtwifi_unlock
 }
 
 drv_mtwifi_setup() {
@@ -218,8 +381,10 @@ drv_mtwifi_setup() {
 	json_select ..
 	main_ifname="${main_ifname:-$1}"
 
+	# v3.2.2 H1d: no /sys check here. At boot the vendor driver creates
+	# ra0/rai0 only when the card loads, i.e. inside mtwifi_apply; the
+	# missing-interface verdict is reached after the reload + wait.
 	radio_load "$main_ifname" || { wireless_setup_failed RADIO_NOT_FOUND; return 1; }
-	[ -e "$MTWIFI_SYSNET/$r_ifname" ] || { wireless_setup_failed IFNAME_MISSING; return 1; }
 
 	# --- band checks: the radio's band comes from its .dat (WirelessMode)
 	if [ -n "$cfg_band" ] && [ "$cfg_band" != "$r_band" ]; then
@@ -255,7 +420,7 @@ drv_mtwifi_setup() {
 	fi
 
 	# --- per-BSS settings
-	m_set="" m_vifs="" m_err="" m_j=0
+	m_set="" m_vifs="" m_err="" m_j=0 m_ssid1=""
 	m_authl="$(dat_get "$r_dat" AuthMode)"
 	m_encl="$(dat_get "$r_dat" EncrypType)"
 	m_hidel="$(dat_get "$r_dat" HideSSID)"
@@ -286,14 +451,10 @@ drv_mtwifi_setup() {
 	[ -z "$vht_bw" ] || [ "$r_band" = 2g ] || mtwifi_add VHT_BW "$vht_bw"
 	[ -z "$country" ] || mtwifi_add CountryCode "$country"
 
-	# --- apply: profile first, then bounce the band via the stock /sbin/wifi
-	local k v
-	printf '%s' "$m_set" | while IFS='	' read -r k v; do
-		[ -n "$k" ] || continue
-		"$MTWIFI_DATCONF" -f "$r_dat" set "$k" "$v" || echo "mtwifi: datconf set $k failed"
-	done
-	"$MTWIFI_WIFI" down "$r_devname"
-	"$MTWIFI_WIFI" up "$r_devname"
+	# --- apply: profile first, then (once) reload the whole card via the stock
+	# /sbin/wifi. The vendor /sbin/wifi drives ONE card; netifd runs both
+	# radios' setup concurrently, so the reload is serialized (v3.2.2 H1/H1b).
+	mtwifi_apply || { wireless_setup_failed "$m_err"; return 1; }
 
 	local p
 	for p in $m_vifs; do
@@ -309,7 +470,10 @@ drv_mtwifi_teardown() {
 	json_select ..
 	main_ifname="${main_ifname:-$1}"
 	radio_load "$main_ifname" || return 0
-	"$MTWIFI_WIFI" down "$r_devname"
+	# v3.2.2 H1b: no `wifi down` here. Whether the other radio is also being
+	# torn down is not knowable, a per-band down does not apply anyway, and
+	# the next netifd setup reloads the card; just invalidate the marker.
+	rm -f "$(mtwifi_marker)"
 }
 
 add_driver mtwifi

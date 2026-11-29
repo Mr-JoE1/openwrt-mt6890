@@ -46,24 +46,25 @@ Values come from the stock firmware, the live device tree and the stock UBI imag
 
 ## What works
 
-**v3.2.0 (2026-11-28) is validated on hardware**: cold power cycle → cellular registration → data call → internet,
-with no manual steps. Every stage is also covered by host-side mocked test suites that run the real shell code against a
+**v3.2.2 (2026-11-29) is validated on hardware**: cold power cycle → cellular registration → data call → internet →
+both Wi-Fi APs on the sticker SSIDs → Wi-Fi LED → editable LuCI wireless page, with no manual steps. Every stage is also covered by host-side mocked test suites that run the real shell code against a
 stubbed `mipc_wan_cli`, `datconf`/`wifi`, `dd-nand`, `mtd` and `ubiattach`, plus OpenWrt's own netifd/jshn helpers.
 
-| Feature | Implementation | On device (v3.2.0) | Mocked tests |
+| Feature | Implementation | On device (v3.2.2) | Mocked tests |
 |---|---|---|---|
-| **Cellular WAN** | netifd protocol `proto mtkmipc` ([`package/mt6890-mtkmipc`](package/mt6890-mtkmipc)) with the stock dial sequence (modem-exception, IMEI, `mtk_netagent`, `check_ia`/`check_nw_status`, link-up gates), auto APN from the SIM, CID-tracked teardown; the full stock data-path chain (`mtk_netagent`, `ql_netd`, `ql_ril_service`, `atci_service`, `thermal_core`) runs under procd | **Works** – registered, bearer up, 8.8.8.8 reachable ~1 min after a cold boot | **698 / 698** |
-| **Wi-Fi** | netifd wireless handler `mtwifi` ([`package/mt6890-mtkwifi`](package/mt6890-mtkwifi)): renders UCI into the stock `.dat` profiles and drives the stock vendor Wi-Fi stack (`mt_wifi` + Lua `/sbin/wifi`) | **Works** – both APs (2.4 + 5 GHz) up, bridged into `br-lan` | **99 / 99** |
+| **Cellular WAN** | netifd protocol `proto mtkmipc` ([`package/mt6890-mtkmipc`](package/mt6890-mtkmipc)) with the stock dial sequence (modem-exception, IMEI, `mtk_netagent`, `check_ia`/`check_nw_status`, link-up gates), auto APN from the SIM, CID-tracked teardown; the full stock data-path chain (`mtk_netagent`, `ql_netd`, `ql_ril_service`, `atci_service`, `thermal_core`) runs under procd; `luci-proto-mtkmipc` (APN/PDP/auth/PLMN/RAT UI) and `luci-app-mt6890` status page (RSRP/RSRQ/SNR/CQI from both RIL formats) | **Works** – registered, bearer up, 8.8.8.8 reachable ~1 min after a cold boot; RAT forced to 4G+5G | **981 / 981** |
+| **Wi-Fi** | netifd wireless handler `mtwifi` ([`package/mt6890-mtkwifi`](package/mt6890-mtkwifi)): renders UCI into the stock `.dat` profiles and drives the stock vendor Wi-Fi stack (`mt_wifi` + Lua `/sbin/wifi`); sticker SSIDs/keys from `/customer` on first boot; one serialized whole-card reload per boot (both radios share one card); `libiwinfo` **mtwifi backend** (adapted from the ZLT X28 port) so LuCI shows status, clients, channels and an editable encryption/key form | **Works** – both APs up on the sticker SSIDs after a cold boot, `ubus network.wireless` reports both radios up, LuCI Wireless fully editable | **259 / 259** |
 | **A/B sysupgrade** | `platform.sh` + `mt6890-bootctl` ([`package/mt6890-sysupgrade`](package/mt6890-sysupgrade)): inactive-slot write, running slot proven from `/proc/cmdline` (refuses otherwise), UBI attach verification, boot record switched last, stock-UCI migration | **Works** – both slots upgraded with `sysupgrade -n`, `mt6890-bootctl confirm` disarms the fallback | **158 / 158** |
 | **LuCI** | LuCI + [Argon](https://github.com/jerrykuku/luci-theme-argon) 3.2.0 (default) and Bootstrap, port version in the footer (`/etc/mt6890_release`) | Works | in the image suite |
 | **Firewall / NAT** | fw3 + `iptables-legacy` (the vendor kernel has no `NF_TABLES`), LAN → cellular masquerade | Works | – |
-| **LEDs** | `mt6890-leds`: power, 4G/5G registration state (green = registered on LTE / NR), red while searching / modem down | Works (Wi-Fi LED pending, [#8](https://github.com/Mr-JoE1/openwrt-mt6890/issues/8)) | in `mtkmipc` suite |
+| **LEDs** | `mt6890-leds`: power, 4G/5G registration state (green = registered on LTE / NR), red while searching / modem down, Wi-Fi LED on carrier of either radio | Works | in `mtkmipc` suite |
+| **opkg feeds** | core feed (28 target packages, usign-signed) hosted as GitHub release assets per tag; the other five feeds point at the official `aarch64_cortex-a53` 24.10 feeds (ABI-compatible with a55) | Works – `opkg update` → 6 lists, signatures verified | in the image suite |
 
-Total: **955 mocked test cases, 0 failures** (`mtkmipc` 698, `sysupgrade` 158, `mtkwifi` 99).
+Total: **1398 mocked test cases, 0 failures** (`mtkmipc` 981, `sysupgrade` 158, `mtkwifi` 259).
 
-Known gaps, tracked as issues: Wi-Fi status LED ([#8](https://github.com/Mr-JoE1/openwrt-mt6890/issues/8)), USB Type-C
-AT command port / `atcid` ([#9](https://github.com/Mr-JoE1/openwrt-mt6890/issues/9)), `opkg` core feed URL
-([#10](https://github.com/Mr-JoE1/openwrt-mt6890/issues/10)). Not planned: nl80211 (`iw`/`hostapd` don't apply to
+Known gaps, tracked as issues: USB Type-C AT command port / `atcid` ([#9](https://github.com/Mr-JoE1/openwrt-mt6890/issues/9),
+v3.2.3). Next (v3.2.3): `kmod-*` provider stubs for the vendor kernel's built-ins (TUN, XFRM/ESP, L2TP, fq_codel/HTB/ifb,
+xt_mark/ipset) so OpenVPN, strongSwan, Tailscale, SQM (fq_codel), mwan3 and the iptables extras install from the feeds. Not planned: nl80211 (`iw`/`hostapd` don't apply to
 `mt_wifi`), fw4/nftables (kernel), a second active SIM (secondary PDN only).
 
 ## Architecture
@@ -184,12 +185,13 @@ sh package/mt6890-sysupgrade/tests/run.sh    # 158 cases
 |---|---|
 | Hardware and firmware analysis | Done |
 | Target tree, vendor import, full image build | Done |
-| Cellular, Wi-Fi, A/B sysupgrade, bootok, LEDs, LuCI | Done, mocked tests 955/955 |
-| Image artefact verification | **PASS**: v3.2.0 factory image sha256 `0870c42b…` (64 MiB UBI), `scripts/verify-image.py` |
-| On-device flash | **Done.** v3.2.0 runs on both slots; A/B upgrade, fallback arming and `confirm` verified on hardware |
-| Cellular data end to end | **Done (v3.2.0).** Cold power cycle → registered → bearer → internet, no manual steps |
+| Cellular, Wi-Fi, A/B sysupgrade, bootok, LEDs, LuCI, opkg feeds | Done, mocked tests 1398/1398 |
+| Image artefact verification | **PASS**: v3.2.2 factory image sha256 `e5e8bc3f…` (64 MiB UBI), `scripts/verify-image.py` |
+| On-device flash | **Done.** v3.2.2 flashed by `sysupgrade` from v3.2.1 and from v3.2.2 (A→B→A→B); fallback arming and `confirm` verified on hardware |
+| Cellular data end to end | **Done (v3.2.0, re-validated v3.2.2).** Cold power cycle → registered → bearer → internet, no manual steps |
+| Wi-Fi end to end | **Done (v3.2.2).** Cold power cycle → both sticker SSIDs, netifd both radios up, Wi-Fi LED, LuCI wireless editable |
 
-Release: [`release/img.bin`](release/img.bin) is the v3.2.0 factory-rootfs UBI image (sha256 `0870c42bb582f5df4edeee0166b93f790ff54a93442ae0f61b402c127874a7b1`),
+Release: [`release/img.bin`](release/img.bin) is the v3.2.2 factory-rootfs UBI image (sha256 `e5e8bc3ff9a53995ca38f632297a3eef803662c3b0238977bc8b1e39c61ee0f9`),
 [`release/img.manifest`](release/img.manifest) lists every package in it. From stock use `scripts/dwr2000m-flash.sh`; from an earlier
 release of this port copy `img.bin` to the device and run `sysupgrade -n /tmp/img.bin`, then `mt6890-bootctl confirm` once it is
 reachable again. Details in the [Flash Plan](https://github.com/Mr-JoE1/openwrt-mt6890/wiki/Flash-Plan).

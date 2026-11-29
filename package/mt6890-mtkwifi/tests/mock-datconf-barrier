@@ -1,0 +1,14 @@
+#!/bin/sh
+# mock-datconf plus a barrier: after the LAST key the handler writes (Channel),
+# wait (max 10 s) until $MOCK_BARRIER_N radios have done the same. Makes
+# "both radios' .dat writes precede the first card reload" deterministic in
+# the concurrent test (a write landing after a reload correctly forces a
+# second reload, which the handler cannot see coming).
+"$(dirname "$0")/datconf" "$@" || exit $?
+[ "$4" = Channel ] || exit 0
+: > "$MOCK_BARRIER_DIR/$(basename "$2")"
+n=0
+while [ "$(ls "$MOCK_BARRIER_DIR" | wc -l)" -lt "${MOCK_BARRIER_N:-2}" ] && [ "$n" -lt 100 ]; do
+	sleep 0.1; n=$((n + 1))
+done
+exit 0

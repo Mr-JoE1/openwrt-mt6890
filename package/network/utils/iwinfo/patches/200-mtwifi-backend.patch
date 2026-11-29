@@ -1,0 +1,690 @@
+--- a/Makefile
++++ b/Makefile
+@@ -17,11 +17,16 @@ IWINFO_CLI_LDFLAGS = $(LDFLAGS) -L. -liwinfo
+ IWINFO_CLI_OBJ     = iwinfo_cli.o
+ 
+ 
+-ifneq ($(filter wl wext madwifi,$(IWINFO_BACKENDS)),)
++ifneq ($(filter wl wext madwifi mtwifi,$(IWINFO_BACKENDS)),)
+ 	IWINFO_CFLAGS  += -DUSE_WEXT
+ 	IWINFO_LIB_OBJ += iwinfo_wext.o iwinfo_wext_scan.o
+ endif
+ 
++ifneq ($(filter mtwifi,$(IWINFO_BACKENDS)),)
++	IWINFO_CFLAGS  += -DUSE_MTWIFI
++	IWINFO_LIB_OBJ += iwinfo_mtwifi.o
++endif
++
+ ifneq ($(filter wl,$(IWINFO_BACKENDS)),)
+ 	IWINFO_CFLAGS  += -DUSE_WL
+ 	IWINFO_LIB_OBJ += iwinfo_wl.o
+--- a/include/iwinfo.h
++++ b/include/iwinfo.h
+@@ -409,6 +409,7 @@ const struct iwinfo_ops * iwinfo_backend_by_name(const char *name);
+ void iwinfo_finish(void);
+ 
+ extern const struct iwinfo_ops wext_ops;
++extern const struct iwinfo_ops mtwifi_ops;
+ extern const struct iwinfo_ops madwifi_ops;
+ extern const struct iwinfo_ops nl80211_ops;
+ extern const struct iwinfo_ops wl_ops;
+--- a/iwinfo_lib.c
++++ b/iwinfo_lib.c
+@@ -391,6 +391,9 @@ static const struct iwinfo_ops *backends[] = {
+ #ifdef USE_WL
+ 	&wl_ops,
+ #endif
++#ifdef USE_MTWIFI
++	&mtwifi_ops,
++#endif
+ #ifdef USE_WEXT
+ 	&wext_ops,
+ #endif
+--- /dev/null
++++ b/iwinfo_mtwifi.c
+@@ -0,0 +1,622 @@
++/*
++ * iwinfo - Wireless Information Library - MediaTek mt_wifi backend (ZLT X28, MT7915 DBDC)
++ *
++ * mt_wifi has no nl80211. Its wireless extensions answer ESSID, BSSID, channel, mode and bit rate, but report
++ * no frequency range, tx power list or stations. Those come from the country's channel tables and the driver's
++ * station table (RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT), with the layout the stock firmware's ioctl_helper.so reads.
++ * The channel and country tables are /usr/share/mt6890-wifi/{channels5,channels2,regions} (package mt6890-mtkwifi).
++ * ra0/ra1 are the 2.4 GHz band and rai0/rai1 the 5 GHz band; radio sections named *_2g / *_5g map to ra0 / rai0.
++ * The station table of an interface holds only that interface's clients (checked on the unit).
++ *
++ * Licensed under GPL-2.0 like the rest of iwinfo.
++ * Origin: zlt-x28-openwrt (mralinp, commit 6a0e08a), adapted for D-Link DWR-2000M A3 (Mr-JoE1/openwrt-mt6890)
++ */
++
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "iwinfo.h"
++#include "iwinfo/utils.h"
++#include "api/wext.h"
++
++#define MTWIFI_SET		(SIOCIWFIRSTPRIV + 0x02)
++#define MTWIFI_GET_SURVEY	(SIOCIWFIRSTPRIV + 0x0D)
++#define MTWIFI_GET_MAC_TABLE	(SIOCIWFIRSTPRIV + 0x1F)
++/*
++ * Station table layout of THIS driver build, from the stock D-Link
++ * ioctl_helper.so StaInfo: calloc(0x5698) = 8 + 554 * 40, entries at
++ * tab + 8 + i * 40 (stride computed as n * 5 << 3). The ZLT X28 build uses
++ * 0x7938 / 56; field offsets inside an entry are the same on both.
++ */
++#define MTWIFI_TABLE_SIZE	0x5698
++#define MTWIFI_ENTRY_SIZE	40
++
++/* Wi-Fi channel to MHz; 2.4 GHz (channel 14 is the odd one) or 5 GHz. */
++static int mtwifi_ch2mhz(int ch, int five)
++{
++	return five ? 5000 + ch * 5 : (ch == 14 ? 2484 : 2407 + ch * 5);
++}
++
++/* begin mtwifi_names */
++static const char *mtwifi_ifname(const char *name)
++{
++	size_t len = strlen(name);
++
++	if (!strcmp(name, "ra0") || !strcmp(name, "ra1") || !strcmp(name, "rai0") || !strcmp(name, "rai1"))
++		return name;
++	if (!strcmp(name, "apcli0") || !strcmp(name, "apclii0"))
++		return name;
++	if (len > 3 && !strcmp(name + len - 3, "_2g"))
++		return "ra0";
++	if (len > 3 && !strcmp(name + len - 3, "_5g"))
++		return "rai0";
++	return NULL;
++}
++
++static int mtwifi_is_5g(const char *ifn)
++{
++	return !strncmp(ifn, "rai", 3) || !strcmp(ifn, "apclii0");
++}
++/* end mtwifi_names */
++
++#define IFN(name) const char *ifn = mtwifi_ifname(name); if (!ifn) return -1
++
++static int mtwifi_probe(const char *name)
++{
++	struct iwreq wrq = {};
++	const char *ifn = mtwifi_ifname(name);
++
++	if (!ifn)
++		return 0;
++	strncpy(wrq.ifr_name, ifn, IFNAMSIZ - 1);
++	return iwinfo_ioctl(SIOCGIWNAME, &wrq) >= 0 && !strncmp(wrq.u.name, "RTWIFI", 6);
++}
++
++
++static int mtwifi_mode(const char *n, int *b)    { IFN(n); return wext_ops.mode(ifn, b); }
++static int mtwifi_channel(const char *n, int *b) { IFN(n); return wext_ops.channel(ifn, b); }
++
++/*
++ * The driver keeps the rate in bits per second in a signed 32-bit field. A 4-stream Wi-Fi 6 rate on 80 MHz (2.40 Gbit/s) wraps negative, which
++ * wext_ops.bitrate rejects ("unknown", "?" in LuCI), so the value is read as unsigned: it stays below 4.29 Gbit/s.
++ */
++static int mtwifi_bitrate(const char *n, int *b)
++{
++	struct iwreq wrq = {};
++
++	IFN(n);
++	strncpy(wrq.ifr_name, ifn, IFNAMSIZ - 1);
++	if (iwinfo_ioctl(SIOCGIWRATE, &wrq) < 0 || !wrq.u.bitrate.value)
++		return -1;
++	*b = (int)((uint32_t)wrq.u.bitrate.value / 1000);
++	return 0;
++}
++
++static int mtwifi_ssid(const char *n, char *b)   { IFN(n); return wext_ops.ssid(ifn, b); }
++static int mtwifi_bssid(const char *n, char *b)  { IFN(n); return wext_ops.bssid(ifn, b); }
++/* begin mtwifi_signal */
++static int mtwifi_signal(const char *n, int *b)
++{
++	IFN(n);
++	if (wext_ops.signal(ifn, b) || *b <= -256 || *b >= 0)
++		return -1;
++	return 0;
++}
++/* end mtwifi_signal */
++static int mtwifi_quality(const char *n, int *b) { IFN(n); return wext_ops.quality(ifn, b); }
++static int mtwifi_quality_max(const char *n, int *b) { IFN(n); return wext_ops.quality_max(ifn, b); }
++
++static int mtwifi_frequency(const char *n, int *b)
++{
++	int ch;
++
++	IFN(n);
++	if (wext_ops.channel(ifn, &ch) || ch <= 0)
++		return -1;
++	*b = mtwifi_ch2mhz(ch, mtwifi_is_5g(ifn));
++	return 0;
++}
++
++static int mtwifi_zero(const char *n, int *b)  { *b = 0; return 0; }
++static int mtwifi_none(const char *n, int *b)  { return -1; }
++static int mtwifi_nostr(const char *n, char *b) { return -1; }
++static int mtwifi_nolist(const char *n, char *b, int *l) { return -1; }
++
++static int mtwifi_hwmodelist(const char *n, int *b)
++{
++	IFN(n);
++	*b = mtwifi_is_5g(ifn) ? (IWINFO_80211_A | IWINFO_80211_N | IWINFO_80211_AC | IWINFO_80211_AX)
++	                       : (IWINFO_80211_B | IWINFO_80211_G | IWINFO_80211_N | IWINFO_80211_AX);
++	return 0;
++}
++
++static int mtwifi_htmodelist(const char *n, int *b)
++{
++	IFN(n);
++	*b = IWINFO_HTMODE_HT20 | IWINFO_HTMODE_HT40 | IWINFO_HTMODE_HE20 | IWINFO_HTMODE_HE40;
++	if (mtwifi_is_5g(ifn))
++		*b |= IWINFO_HTMODE_VHT20 | IWINFO_HTMODE_VHT40 | IWINFO_HTMODE_VHT80 | IWINFO_HTMODE_VHT160 |
++		      IWINFO_HTMODE_HE80 | IWINFO_HTMODE_HE160;
++	return 0;
++}
++
++static int mtwifi_hardware_name(const char *n, char *b)
++{
++	strcpy(b, "MediaTek MT7915D (mt_wifi)");
++	return 0;
++}
++
++static int mtwifi_phyname(const char *n, char *b)
++{
++	IFN(n);
++	strcpy(b, ifn);
++	return 0;
++}
++
++/* Read non-secret status keys from the profile for this band. */
++static int mtwifi_profile(const char *ifn, const char *key, char *val, size_t size)
++{
++	char line[128];
++	size_t klen = strlen(key);
++	int found = -1;
++	FILE *f = fopen(mtwifi_is_5g(ifn) ? "/etc/wireless/mediatek/mt7915.dbdc.b1.dat" :
++	                "/etc/wireless/mediatek/mt7915.dbdc.b0.dat", "r");
++
++	if (!f)
++		return -1;
++	while (found && fgets(line, sizeof(line), f)) {
++		if (strncmp(line, key, klen) || line[klen] != '=')
++			continue;
++		snprintf(val, size, "%s", line + klen + 1);
++		val[strcspn(val, "\r\n")] = 0;
++		found = 0;
++	}
++	fclose(f);
++	return found;
++}
++
++static int mtwifi_country(const char *n, char *b)
++{
++	char val[8];
++
++	if (mtwifi_profile("rai0", "CountryCode", val, sizeof(val)) || strlen(val) != 2)
++		return -1;
++	strcpy(b, val);
++	return 0;
++}
++
++/* The countries /usr/share/mt6890-wifi/regions maps to driver regions; rpcd names them from the ISO table. */
++static int mtwifi_countrylist(const char *n, char *buf, int *len)
++{
++	struct iwinfo_country_entry *e = (struct iwinfo_country_entry *)buf;
++	char line[16];
++	int cnt = 0;
++	FILE *f = fopen("/usr/share/mt6890-wifi/regions", "r");
++
++	if (!f)
++		return -1;
++	while (fgets(line, sizeof(line), f) && (cnt + 1) * (int)sizeof(*e) <= IWINFO_BUFSIZE) {
++		e->iso3166 = line[0] * 256 + line[1];
++		e->ccode[0] = line[0];
++		e->ccode[1] = line[1];
++		e->ccode[2] = 0;
++		e++;
++		cnt++;
++	}
++	fclose(f);
++	*len = cnt * sizeof(*e);
++	return 0;
++}
++
++/* Channels of one row of a "<region> <channels...>" table (channels5: CountryRegionABand, channels2: CountryRegion; both
++ * generated from the stock mtkwifi.lua ChannelList_*_All). Returns the channel count, 0 when the row is missing, -1 when
++ * the file is. DFS channels (5250-5730 MHz: 52-64, 100-144) are flagged restricted. */
++static int mtwifi_table_row(const char *path, int region, int five, struct iwinfo_freqlist_entry *e)
++{
++	char line[256], *tok;
++	int cnt = 0, ch, found = 0;
++	FILE *f = fopen(path, "r");
++
++	if (!f)
++		return -1;
++	while (!found && fgets(line, sizeof(line), f))
++		found = line[0] >= '0' && line[0] <= '9' && atoi(line) == region;
++	fclose(f);
++	if (!found)
++		return 0;
++	tok = strtok(line, " \r\n");
++	while (tok && (tok = strtok(NULL, " \r\n")) && (cnt + 1) * (int)sizeof(*e) <= IWINFO_BUFSIZE) {
++		ch = atoi(tok);
++		if (ch <= 0)
++			continue;
++		memset(e, 0, sizeof(*e));
++		e->band = five ? IWINFO_BAND_5 : IWINFO_BAND_24;
++		e->channel = ch;
++		e->mhz = mtwifi_ch2mhz(ch, five);
++		e->restricted = five && ((ch >= 52 && ch <= 64) || (ch >= 100 && ch <= 144));
++		e++;
++		cnt++;
++	}
++	return cnt;
++}
++
++/* The channels of the region in the rendered profile, so a saved country shows after apply. A missing row falls back to
++ * row 1 (5 GHz) or 1..13 (2.4 GHz): an empty list blanks the LuCI form. Only a missing 5 GHz file returns -1. */
++static int mtwifi_freqlist(const char *n, char *buf, int *len)
++{
++	struct iwinfo_freqlist_entry *e = (struct iwinfo_freqlist_entry *)buf;
++	char val[8];
++	int i, cnt, five;
++
++	IFN(n);
++	five = mtwifi_is_5g(ifn);
++	if (five) {
++		int region = mtwifi_profile("rai0", "CountryRegionABand", val, sizeof(val)) ? 9 : atoi(val);
++
++		cnt = mtwifi_table_row("/usr/share/mt6890-wifi/channels5", region, 1, e);
++		if (cnt == 0 && region != 1)
++			cnt = mtwifi_table_row("/usr/share/mt6890-wifi/channels5", 1, 1, e);
++		if (cnt < 0)
++			return -1;
++	} else {
++		int region = mtwifi_profile("ra0", "CountryRegion", val, sizeof(val)) ? 1 : atoi(val);
++
++		cnt = mtwifi_table_row("/usr/share/mt6890-wifi/channels2", region, 0, e);
++		if (cnt <= 0) {
++			cnt = 13;
++			for (i = 1; i <= cnt; i++) {
++				memset(&e[i - 1], 0, sizeof(*e));
++				e[i - 1].band = IWINFO_BAND_24;
++				e[i - 1].channel = i;
++				e[i - 1].mhz = mtwifi_ch2mhz(i, 0);
++			}
++		}
++	}
++	*len = cnt * sizeof(*e);
++	return 0;
++}
++
++/* Rate word at +0x14: MCS bits 0-5 (VHT/HE: MCS 0-3, NSS-1 4-5), BW bits 7-8, short GI bit 9, mode bits 13-15. */
++static void mtwifi_rate(uint16_t w, struct iwinfo_rate_entry *r)
++{
++	unsigned mode = w >> 13, mcs = w & 0x3f;
++
++	r->mhz = 20 << ((w >> 7) & 3);
++	r->is_40mhz = r->mhz == 40;
++	r->is_short_gi = (w >> 9) & 1;
++	r->is_ht = mode == 2 || mode == 3;
++	r->is_vht = mode == 4;
++	r->is_he = mode >= 5;
++	if (r->is_vht || r->is_he) {
++		r->mcs = mcs & 0xf;
++		r->nss = ((mcs >> 4) & 3) + 1;
++	} else {
++		r->mcs = (r->is_ht) ? mcs : -1;
++	}
++}
++
++static int mtwifi_assoclist(const char *n, char *buf, int *len)
++{
++	struct iwinfo_assoclist_entry *out = (struct iwinfo_assoclist_entry *)buf;
++	struct iwreq wrq = {};
++	unsigned char *tab, *e;
++	uint64_t num;
++	int i, j, cnt = 0;
++
++	IFN(n);
++	tab = calloc(1, MTWIFI_TABLE_SIZE);
++	if (!tab)
++		return -1;
++	strncpy(wrq.ifr_name, ifn, IFNAMSIZ - 1);
++	wrq.u.data.pointer = tab;
++	wrq.u.data.length = MTWIFI_TABLE_SIZE;
++	if (iwinfo_ioctl(MTWIFI_GET_MAC_TABLE, &wrq) < 0) {
++		free(tab);
++		return -1;
++	}
++	memcpy(&num, tab, sizeof(num));
++	if (num > (MTWIFI_TABLE_SIZE - 8) / MTWIFI_ENTRY_SIZE)
++		num = 0;
++	for (i = 0; i < (int)num && (cnt + 1) * (int)sizeof(*out) <= IWINFO_BUFSIZE; i++) {
++		int8_t best = -127;
++		uint16_t rate;
++		uint32_t ct;
++
++		e = tab + 8 + i * MTWIFI_ENTRY_SIZE;
++		memset(out, 0, sizeof(*out));
++		memcpy(out->mac, e + 1, 6);
++		for (j = 0; j < 4; j++)
++			if ((int8_t)e[0xc + j] < 0 && (int8_t)e[0xc + j] > best)
++				best = (int8_t)e[0xc + j];
++		out->signal = out->signal_avg = best;
++		out->noise = -95;
++		memcpy(&ct, e + 0x10, sizeof(ct));
++		out->connected_time = ct;
++		memcpy(&rate, e + 0x14, sizeof(rate));
++		mtwifi_rate(rate, &out->tx_rate);
++		out->rx_rate = out->tx_rate;
++		out->is_authorized = out->is_authenticated = out->is_wme = 1;
++		out++;
++		cnt++;
++	}
++	free(tab);
++	*len = cnt * sizeof(*out);
++	return 0;
++}
++
++/* begin mtwifi_scan_line */
++/* One RTMPCommSiteSurveyData line: No Ch SSID(%-33s) BSSID Security(%-23s) Signal(%) W-Mode ExtCH NT SSID_Len. Columns
++ * are fixed up to the BSSID; the rest are tokens, as a Security of 23 chars or more runs into the signal digits. Returns
++ * 0 for other lines. */
++static int mtwifi_scan_line(const char *l, int five, struct iwinfo_scanlist_entry *e)
++{
++	char sec[40], wmode[16], ext[8], nt[4], *ciph;
++	unsigned m[6];
++	int i, ch, pct = -1, slen, used = 0;
++	size_t flen;
++
++	if (strlen(l) < 62 || sscanf(l + 4, "%d", &ch) != 1 || ch <= 0 ||
++	    sscanf(l + 41, "%2x:%2x:%2x:%2x:%2x:%2x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6 ||
++	    sscanf(l + 61, "%39s%n", sec, &used) != 1)
++		return 0;
++	if (strlen(sec) >= 23 && (ciph = strrchr(sec, '/'))) {
++		while (*ciph && (*ciph < '0' || *ciph > '9'))
++			ciph++;
++		if (!strncmp(ciph - 2, "MP", 2))	/* CCMP256, GCMP128: those digits are the cipher's */
++			ciph += strlen(ciph) >= 3 ? 3 : 0;
++		if (*ciph)
++			pct = atoi(ciph);
++		*ciph = 0;
++	}
++	if (pct < 0) {
++		int more = 0;
++
++		if (sscanf(l + 61 + used, "%d%n", &pct, &more) != 1)
++			return 0;
++		used += more;
++	}
++	if (sscanf(l + 61 + used, "%15s %7s %3s %d", wmode, ext, nt, &slen) != 4)
++		return 0;
++
++	memset(e, 0, sizeof(*e));
++	for (i = 0; i < 6; i++)
++		e->mac[i] = m[i];
++	for (flen = 33; flen && l[8 + flen - 1] == ' '; flen--)
++		;
++	if (slen > 0 && (size_t)slen != flen && flen > 2 && !strncmp(l + 8, "0x", 2)) {
++		/* Not printable: the driver gives hex of the first 14 bytes at most. */
++		for (i = 0; i * 2 + 2 < (int)flen && i < IWINFO_ESSID_MAX_SIZE; i++) {
++			unsigned c;
++
++			if (sscanf(l + 10 + i * 2, "%2x", &c) != 1)
++				break;
++			e->ssid[i] = c;
++		}
++	} else if (slen > 0) {
++		memcpy(e->ssid, l + 8, flen < IWINFO_ESSID_MAX_SIZE ? flen : IWINFO_ESSID_MAX_SIZE);
++	}
++	e->mode = !strcmp(nt, "Ad") ? IWINFO_OPMODE_ADHOC : IWINFO_OPMODE_MASTER;
++	e->band = five ? IWINFO_BAND_5 : IWINFO_BAND_24;
++	e->channel = ch;
++	e->mhz = mtwifi_ch2mhz(ch, five);
++	/* The driver's percent back to dBm; 100 % is anything from -50 dBm up. */
++	e->signal = (pct >= 24 ? (pct - 24) * 10 / 26 - 80 : pct * 10 / 26 - 90) + 0x100;
++	e->quality = pct;
++	e->quality_max = 100;
++	e->ht_chan_info.primary_chan = ch;
++	e->ht_chan_info.secondary_chan_off = !strcmp(ext, "ABOVE") ? 1 : !strcmp(ext, "BELOW") ? 3 : 0;
++	e->ht_chan_info.chan_width = !!e->ht_chan_info.secondary_chan_off;
++
++	ciph = strchr(sec, '/');
++	if (ciph)
++		*ciph++ = 0;
++	if (!strcmp(sec, "OPEN") && (!ciph || !strcmp(ciph, "NONE")))
++		return 1;
++	e->crypto.enabled = 1;
++	if (!strcmp(sec, "OWE")) {
++		e->crypto.wpa_version = 4;
++		e->crypto.auth_suites = IWINFO_KMGMT_OWE;
++	} else if (strstr(sec, "WPA") || strstr(sec, "SAE")) {
++		int psk = !!strstr(sec, "PSK");
++
++		if (strstr(sec, "WPAPSK") || strstr(sec, "WPA1") || !strcmp(sec, "WPA"))
++			e->crypto.wpa_version |= 1;
++		if (strstr(sec, "WPA2"))
++			e->crypto.wpa_version |= 2;
++		if (strstr(sec, "WPA3") || strstr(sec, "SAE"))
++			e->crypto.wpa_version |= 4;
++		if (psk && (e->crypto.wpa_version & 3))
++			e->crypto.auth_suites |= IWINFO_KMGMT_PSK;
++		if ((psk || strstr(sec, "SAE")) && (e->crypto.wpa_version & 4))
++			e->crypto.auth_suites |= IWINFO_KMGMT_SAE;
++		if (!psk && !strstr(sec, "SAE"))
++			e->crypto.auth_suites |= IWINFO_KMGMT_8021x;
++	} else {
++		e->crypto.auth_algs = !strcmp(sec, "OPEN") ? IWINFO_AUTH_OPEN : !strcmp(sec, "SHARED") ? IWINFO_AUTH_SHARED :
++		                      IWINFO_AUTH_OPEN | IWINFO_AUTH_SHARED;
++	}
++	if (ciph && !strcmp(ciph, "WEP"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_WEP40 | IWINFO_CIPHER_WEP104;
++	else if (ciph && !strcmp(ciph, "TKIPAES"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_TKIP | IWINFO_CIPHER_CCMP;
++	else if (ciph && !strcmp(ciph, "TKIP"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_TKIP;
++	else if (ciph && !strcmp(ciph, "AES"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_CCMP;
++	else if (ciph && !strcmp(ciph, "GCMP256"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_GCMP256;
++	else if (ciph && !strcmp(ciph, "CCMP256"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_CCMP256;
++	else if (ciph && !strcmp(ciph, "GCMP128"))
++		e->crypto.pair_ciphers = IWINFO_CIPHER_GCMP;
++	e->crypto.group_ciphers = e->crypto.pair_ciphers;
++	return 1;
++}
++/* end mtwifi_scan_line */
++
++/* A full survey leaves the band long enough that a 5 GHz phone moved to 2.4 GHz every time (observed); a partial one visits
++ * a channel at a time and it stayed. That takes up to these seconds (measured 16 and 9), and the table ioctl would wait
++ * for it in the kernel, so a call starts a survey and returns nothing until it is done: LuCI asks again every few seconds
++ * and keeps showing what it had. Start one at most every MTWIFI_SCAN_EVERY seconds, as LuCI keeps asking while it is open. */
++#define MTWIFI_SCAN_EVERY	60
++#define MTWIFI_SCAN_TIME(five)	((five) ? 18 : 11)
++#define MTWIFI_SCAN_BUF		5000	/* a table read returns at most about 4 KB, then continues at an index */
++
++/* 1 while a survey runs (one is started if due), 0 when the table can be read, -1 on error. */
++static int mtwifi_scan_busy(const char *ifn, int five)
++{
++	char stamp[32], cmd[] = "PartialScan=1";
++	struct iwreq wrq = {};
++	struct stat st;
++	time_t age;
++	FILE *f;
++
++	snprintf(stamp, sizeof(stamp), "/tmp/mtwifi-scan-%s", ifn);
++	if (!stat(stamp, &st)) {
++		age = time(NULL) - st.st_mtime;
++		if (age < MTWIFI_SCAN_TIME(five))
++			return 1;
++		if (age < MTWIFI_SCAN_EVERY)
++			return 0;
++	}
++	strncpy(wrq.ifr_name, ifn, IFNAMSIZ - 1);
++	wrq.u.data.pointer = cmd;
++	wrq.u.data.length = sizeof(cmd);
++	if (iwinfo_ioctl(MTWIFI_SET, &wrq) < 0)
++		return -1;
++	f = fopen(stamp, "w");
++	if (f)
++		fclose(f);
++	return 1;
++}
++
++static int mtwifi_scanlist(const char *n, char *buf, int *len)
++{
++	struct iwinfo_scanlist_entry *first = (struct iwinfo_scanlist_entry *)buf, *out = first;
++	char *data, *line, *next;
++	const char *ifn = mtwifi_ifname(n);
++	int five, busy, i, idx = 0, total = -1, cnt = 0;
++
++	if (!ifn)
++		return -1;
++	five = mtwifi_is_5g(ifn);
++	ifn = five ? "rai0" : "ra0";
++	*len = 0;
++	busy = mtwifi_scan_busy(ifn, five);
++	if (busy)
++		return busy < 0 ? -1 : 0;
++	data = malloc(MTWIFI_SCAN_BUF + 1);
++	if (!data)
++		return -1;
++	while (total < 0 || idx < total) {
++		struct iwreq wrq = {};
++		int before = idx;
++
++		snprintf(data, MTWIFI_SCAN_BUF, "%d", idx);
++		strncpy(wrq.ifr_name, ifn, IFNAMSIZ - 1);
++		wrq.u.data.pointer = data;
++		wrq.u.data.length = MTWIFI_SCAN_BUF;
++		if (iwinfo_ioctl(MTWIFI_GET_SURVEY, &wrq) < 0 || wrq.u.data.length >= MTWIFI_SCAN_BUF)
++			break;
++		data[wrq.u.data.length] = 0;
++		for (line = data; line; line = next) {
++			next = strchr(line, '\n');
++			if (next)
++				*next++ = 0;
++			if (total < 0 && sscanf(line, "Total=%d", &total) == 1)
++				continue;
++			if ((cnt + 1) * (int)sizeof(*out) <= IWINFO_BUFSIZE && mtwifi_scan_line(line, five, out)) {
++				idx++;
++				/* The table can list a network twice right after a survey (observed). */
++				for (i = 0; i < cnt && memcmp(first[i].mac, out->mac, 6); i++)
++					;
++				if (i == cnt) {
++					out++;
++					cnt++;
++				}
++			}
++		}
++		if (idx == before)
++			break;
++	}
++	free(data);
++	*len = cnt * sizeof(*out);
++	return 0;
++}
++
++/* begin mtwifi_crypto */
++static int mtwifi_crypto(const char *auth, const char *cipher, struct iwinfo_crypto_entry *c)
++{
++	memset(c, 0, sizeof(*c));
++	c->auth_algs = IWINFO_AUTH_OPEN;
++	if (!strcmp(auth, "OPEN") && !strcmp(cipher, "NONE"))
++		return 0;
++	if (strstr(auth, "WPAPSK")) c->wpa_version |= 1;
++	if (strstr(auth, "WPA2")) c->wpa_version |= 2;
++	if (strstr(auth, "WPA3")) c->wpa_version |= 4;
++	if (!c->wpa_version)
++		return -1;
++	c->enabled = 1;
++	if (c->wpa_version & 3)
++		c->auth_suites |= strstr(auth, "PSK") ? IWINFO_KMGMT_PSK : IWINFO_KMGMT_8021x;
++	if (c->wpa_version & 4)
++		c->auth_suites |= IWINFO_KMGMT_SAE;
++	if (strstr(cipher, "AES")) c->pair_ciphers |= IWINFO_CIPHER_CCMP;
++	if (strstr(cipher, "TKIP")) c->pair_ciphers |= IWINFO_CIPHER_TKIP;
++	c->group_ciphers = c->pair_ciphers;
++	return 0;
++}
++/* end mtwifi_crypto */
++
++static int mtwifi_encryption(const char *n, char *b)
++{
++	char auth[64], cipher[32];
++	int client;
++	IFN(n);
++	client = !strcmp(ifn, "apcli0") || !strcmp(ifn, "apclii0");
++	if (mtwifi_profile(ifn, client ? "ApCliAuthMode" : "AuthMode", auth, sizeof(auth)) ||
++	    mtwifi_profile(ifn, client ? "ApCliEncrypType" : "EncrypType", cipher, sizeof(cipher)))
++		return -1;
++	return mtwifi_crypto(auth, cipher, (struct iwinfo_crypto_entry *)b);
++}
++
++/* iwinfo_finish() calls every backend's close() unchecked. */
++static void mtwifi_close(void) { }
++
++const struct iwinfo_ops mtwifi_ops = {
++	.name             = "mtwifi",
++	.probe            = mtwifi_probe,
++	.mode             = mtwifi_mode,
++	.channel          = mtwifi_channel,
++	.center_chan1     = mtwifi_none,
++	.center_chan2     = mtwifi_none,
++	.frequency        = mtwifi_frequency,
++	.frequency_offset = mtwifi_zero,
++	.txpower          = mtwifi_none,
++	.txpower_offset   = mtwifi_zero,
++	.bitrate          = mtwifi_bitrate,
++	.signal           = mtwifi_signal,
++	.noise            = mtwifi_none,
++	.quality          = mtwifi_quality,
++	.quality_max      = mtwifi_quality_max,
++	.mbssid_support   = mtwifi_zero,
++	.hwmodelist       = mtwifi_hwmodelist,
++	.htmodelist       = mtwifi_htmodelist,
++	.htmode           = mtwifi_none,
++	.ssid             = mtwifi_ssid,
++	.bssid            = mtwifi_bssid,
++	.country          = mtwifi_country,
++	.hardware_id      = mtwifi_nostr,
++	.hardware_name    = mtwifi_hardware_name,
++	.encryption       = mtwifi_encryption,
++	.phyname          = mtwifi_phyname,
++	.assoclist        = mtwifi_assoclist,
++	.txpwrlist        = mtwifi_nolist,
++	.scanlist         = mtwifi_scanlist,
++	.freqlist         = mtwifi_freqlist,
++	.countrylist      = mtwifi_countrylist,
++	.survey           = mtwifi_nolist,
++	.lookup_phy       = mtwifi_nostr,
++	.close            = mtwifi_close,
++};
+--- a/iwinfo_wext.c
++++ b/iwinfo_wext.c
+@@ -542,6 +542,12 @@ static int wext_get_frequency_offset(const char *ifname, int *buf)
+ 	return -1;
+ }
+ 
++/* wext_ops had no htmode, and iwinfo_cli calls it unchecked (apcli0 info segfaulted). */
++static int wext_get_htmode(const char *ifname, int *buf)
++{
++	return -1;
++}
++
+ const struct iwinfo_ops wext_ops = {
+ 	.name             = "wext",
+ 	.probe            = wext_probe,
+@@ -561,6 +567,7 @@ const struct iwinfo_ops wext_ops = {
+ 	.hwmodelist       = wext_get_hwmodelist,
+ 	.htmodelist       = wext_get_htmodelist,
+ 	.mode             = wext_get_mode,
++	.htmode           = wext_get_htmode,
+ 	.ssid             = wext_get_ssid,
+ 	.bssid            = wext_get_bssid,
+ 	.country          = wext_get_country,
