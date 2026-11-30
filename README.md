@@ -153,7 +153,7 @@ This port is built and maintained in spare time, on hardware the vendor abandone
 router back to life, you can [**buy me a coffee ☕**](https://buymeacoffee.com/mrjo3) — it funds the next
 device teardown. Starring the repo and filing good bug reports helps just as much.
 
-<a href="https://buymeacoffee.com/mrjo3"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-mrjo3-ffdd00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
+<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="48" width="206"></a>
 
 ## License
 
