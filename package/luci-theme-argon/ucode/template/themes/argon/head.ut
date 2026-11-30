@@ -128,7 +128,8 @@
 	{% if (!is_login): %}
 	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ version.luciversion }}"></script>
 	<script src="{{ resource }}/cbi.js?v={{ version.luciversion }}"></script>
-	{# LuCI derives the cache version for all dynamically required modules from this URL. -#}
-	<script src="{{ resource }}/luci.js?v={{ version.luciversion }}-argon-{{ readfile('/www' + media + '/js-version', 16) }}"></script>
+	{# LuCI derives the cache version for all dynamically required modules from this URL.
+	   pkgs_update_time (opkg/apk db mtime, as in upstream header.ut) changes on every flash/install. -#}
+	<script src="{{ resource }}/luci.js?v={{ version.luciversion }}-argon-{{ readfile('/www' + media + '/js-version', 16) }}-{{ pkgs_update_time }}"></script>
 	{% endif %}
 </head>

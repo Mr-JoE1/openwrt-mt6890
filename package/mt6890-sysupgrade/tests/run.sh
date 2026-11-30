@@ -310,9 +310,9 @@ check "D2 status: ubi.mtd=13 (mcf2_b) -> booted=unknown target=refused" eq "$(BC
 # v3.2.0 D4: port version stamp (/etc/mt6890_release) in status
 # (v3.2.1 G1: stamp bumped to v3.2.1)
 REL="$TOP/target/linux/mt6890/base-files/etc/mt6890_release"
-check "D4: release stamp shipped: MT6890_PORT_VERSION=v3.2.2" grep -qx 'MT6890_PORT_VERSION=v3.2.2' "$REL"
-check "D4: status prints port_version=v3.2.2 (from the stamp)" \
-	has /dev/stdin "^port_version=v3.2.2\$" <<-EOF
+check "D4: release stamp shipped: MT6890_PORT_VERSION=v3.2.3" grep -qx 'MT6890_PORT_VERSION=v3.2.3' "$REL"
+check "D4: status prints port_version=v3.2.3 (from the stamp)" \
+	has /dev/stdin "^port_version=v3.2.3\$" <<-EOF
 $(MT6890_RELEASE="$REL" $TEST_SHELL "$F/usr/bin/mt6890-bootctl" status 2>/dev/null)
 EOF
 check "D4: status without the stamp -> port_version=unknown" \

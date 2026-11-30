@@ -8,3 +8,4 @@ Screenshots docs tests tools README* RELEASE* removed; Makefile LICENSE
 htdocs less po root ucode compat kept. No other modification in E1
 (local changes, if any, land in later commits of this tree).
 v3.2.0 E5 (local): install trims ucode/template/themes/argon/footer.ut from the ipk — provided by mt6890-luci-footer instead (opkg file clash).
+v3.2.3 R2 (local): head.ut appends -{{ pkgs_update_time }} to the luci.js ?v= (browsers kept the previous image's LuCI modules); PKG_RELEASE 20261130.

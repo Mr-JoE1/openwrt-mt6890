@@ -64,8 +64,8 @@ check "D3: zz-legacy installs /usr/sbin/iptables via ALTERNATIVES" \
 REL="$TOP/target/linux/mt6890/base-files/etc/mt6890_release"
 FOOT="$TOP/package/mt6890-luci-footer/files/usr/share/ucode/template/themes/bootstrap/footer.ut"
 check "D4: /etc/mt6890_release shipped" [ -f "$REL" ]
-check "D4: stamp says MT6890_PORT_VERSION=v3.2.2 (v3.2.2 bump)" \
-	grep -qx 'MT6890_PORT_VERSION=v3.2.2' "$REL"
+check "D4: stamp says MT6890_PORT_VERSION=v3.2.3 (v3.2.3 bump)" \
+	grep -qx 'MT6890_PORT_VERSION=v3.2.3' "$REL"
 check "D4: footer imports readfile from fs (ucode)" has "$FOOT" "import { readfile } from 'fs'"
 check "D4: footer reads /etc/mt6890_release" has "$FOOT" "readfile('/etc/mt6890_release')"
 check "D4: footer matches MT6890_PORT_VERSION= from the stamp" has "$FOOT" 'MT6890_PORT_VERSION=(\S+)'
@@ -98,6 +98,15 @@ check "E1: tree pruned: no Screenshots" [ ! -e "$ARG/Screenshots" ]
 check "E1: tree pruned: no docs" [ ! -e "$ARG/docs" ]
 check "E1: tree pruned: no tests" [ ! -e "$ARG/tests" ]
 check "E1: tree pruned: no tools" [ ! -e "$ARG/tools" ]
+
+# --- R2 (v3.2.3): the JS loader URL must change on every flash/install ---
+# luci.js copies its own ?v= to every module request; a constant ?v= (Argon js-version
+# only) made browsers keep the previous image's wireless.js. Source file check, not the image.
+ARGHEAD="$ARG/ucode/template/themes/argon/head.ut"
+check "R2: argon head.ut has a luci.js?v= line with js-version and pkgs_update_time" \
+	sh -c 'grep "luci\.js?v=" "$1" | grep "js-version" | grep -q "pkgs_update_time"' _ "$ARGHEAD"
+check "R2: argon PKG_RELEASE is not the previous 20261124" \
+	sh -c '! grep -qx "PKG_RELEASE:=20261124" "$1"' _ "$ARG/Makefile"
 check "E1: tree pruned: no README*" [ -z "$(ls "$ARG"/README* 2>/dev/null)" ]
 check "E1: tree pruned: no RELEASE*" [ -z "$(ls "$ARG"/RELEASE* 2>/dev/null)" ]
 
@@ -360,8 +369,8 @@ if [ -d "$E4T" ]; then
 	for f in "$FOOT" "$AFOOT"; do
 		case "$f" in *bootstrap*) n=bootstrap ;; *) n=argon ;; esac
 		r="$(e4_render "$f" a)"
-		check "E4: $n: renders 'port v3.2.2' when the stamp exists" \
-			[ "$r" = "port v3.2.2" ]
+		check "E4: $n: renders 'port v3.2.3' when the stamp exists" \
+			[ "$r" = "port v3.2.3" ]
 		r="$(e4_render "$f" b)"
 		check "E4: $n: renders 'port' when readfile returns null" [ "$r" = "port" ]
 		r="$(e4_render "$f" c)"
@@ -879,6 +888,157 @@ check "I1: real run without the token env var -> non-zero, before any network" [
 check "I1: token value is never echoed (only the env var name)" \
 	sh -c '! grep -q "ghp_\|github_pat_" "$1" "$2"' _ "$I1T/real.out" "$I1T/real.err"
 rm -rf "$I1T"
+
+# K0: package/vendor Makefiles + README are tracked, stock binaries (files/) are not
+k0want="package/vendor/README.md
+package/vendor/vendor-compat-libs/Makefile
+package/vendor/vendor-kernel-4.19.205/Makefile
+package/vendor/vendor-modem-stack/Makefile
+package/vendor/vendor-mtwifi-fw/Makefile"
+k0have="$(git -C "$TOP" ls-files package/vendor | LC_ALL=C sort)"
+check "K0: git ls-files package/vendor is exactly the 4 Makefiles + README.md" [ "$k0have" = "$k0want" ]
+check "K0: nothing under package/vendor/*/files/ is tracked" \
+	sh -c '! git -C "$1" ls-files package/vendor | grep -q "/files/"' _ "$TOP"
+check "K0: .gitignore ignores /package/vendor/*/files/" has "$TOP/.gitignore" '/package/vendor/*/files/'
+check "K0: .gitignore has no bare /package/vendor/ line" \
+	sh -c '! grep -qx "/package/vendor/" "$1"' _ "$TOP/.gitignore"
+
+# K2 (v3.2.3): sqm-scripts without cake (vendor kernel has no NET_SCH_CAKE)
+K2M="$TOP/package/mt6890-sqm-scripts/Makefile"
+K2S="$TOP/package/mt6890-sqm-scripts/files/simple-qos.sed"
+K2F="$TOP/feeds/packages/net/sqm-scripts/Makefile"
+K2P="$TOP/target/linux/mt6890/kmod-provides.txt"
+check "K2: local sqm-scripts Makefile exists" [ -f "$K2M" ]
+check "K2: PKG_NAME stays sqm-scripts" has "$K2M" "PKG_NAME:=sqm-scripts"
+check "K2: PKG_RELEASE is 2-mt6890" has "$K2M" "PKG_RELEASE:=2-mt6890"
+check "K2: no kmod-sched-cake string anywhere in our Makefile" hasnt "$K2M" "kmod-sched-cake"
+check "K2: DEPENDS keeps +kmod-ifb" \
+	sh -c 'grep "^  DEPENDS:=" "$1" | grep -qF "+kmod-ifb"' _ "$K2M"
+check "K2: DEPENDS is tc kmod-ifb iptables iptables-mod-ipopt" \
+	has "$K2M" "DEPENDS:=+tc +kmod-ifb +iptables +iptables-mod-ipopt"
+check "K2: header explains why (vendor kernel, no cake)" \
+	sh -c 'grep -q "^#.*vendor kernel" "$1" && grep -q "^#.*NET_SCH_CAKE" "$1"' _ "$K2M"
+check "K2: install seds the staged copy (\$(1)/etc/config/sqm), not the source" \
+	has "$K2M" 'sed -i -f $(CURDIR)/files/simple-qos.sed $(1)/etc/config/sqm'
+check "K2: sed script shipped" [ -f "$K2S" ]
+if [ -f "$K2F" ]; then
+	check "K2: upstream feed Makefile still has kmod-sched-cake (check is meaningful)" has "$K2F" "kmod-sched-cake"
+	check "K2: PKG_SOURCE_VERSION identical to the feed" \
+		[ "$(grep '^PKG_SOURCE_VERSION' "$K2M")" = "$(grep '^PKG_SOURCE_VERSION' "$K2F")" ]
+	check "K2: PKG_VERSION identical to the feed" \
+		[ "$(grep '^PKG_VERSION' "$K2M")" = "$(grep '^PKG_VERSION' "$K2F")" ]
+	check "K2: PKG_SOURCE_PROTO/URL identical to the feed" \
+		[ "$(grep '^PKG_SOURCE_\(PROTO\|URL\)' "$K2M")" = "$(grep '^PKG_SOURCE_\(PROTO\|URL\)' "$K2F")" ]
+	check "K2: PKG_MIRROR_HASH identical to the feed" \
+		[ "$(grep '^PKG_MIRROR_HASH' "$K2M")" = "$(grep '^PKG_MIRROR_HASH' "$K2F")" ]
+else
+	ok "K2: feed Makefile not present, identity checks skipped"
+fi
+check "K2: kmod-provides.txt has kmod-ifb" grep -qx 'kmod-ifb' "$K2P"
+check "K2: kmod-provides.txt has no kmod-sched-cake" sh -c '! grep -qx "kmod-sched-cake" "$1"' _ "$K2P"
+# behavioural: the sed turns only the FIRST queue section into fq_codel/simple.qos
+K2T="$(mktemp -d "${TMPDIR:-/tmp}/ti-k2.XXXXXX")" || bad "K2: mktemp failed"
+if [ -d "$K2T" ]; then
+	cat > "$K2T/sqm" <<'EOF'
+config queue 'eth1'
+	option enabled '0'
+	option interface 'eth1'
+	option qdisc 'cake'
+	option script 'piece_of_cake.qos'
+	option download '85000'
+
+config queue 'second'
+	option qdisc 'cake'
+	option script 'layer_cake.qos'
+EOF
+	sed -f "$K2S" "$K2T/sqm" > "$K2T/out"
+	check "K2: first queue gets qdisc fq_codel" \
+		[ "$(sed -n "1,/^\$/p" "$K2T/out" | grep -c "option qdisc 'fq_codel'")" = 1 ]
+	check "K2: first queue gets script simple.qos" \
+		[ "$(sed -n "1,/^\$/p" "$K2T/out" | grep -c "option script 'simple.qos'")" = 1 ]
+	check "K2: first queue keeps no cake option" \
+		[ "$(sed -n "1,/^\$/p" "$K2T/out" | grep -c "cake")" = 0 ]
+	check "K2: first queue keeps its other options" \
+		sh -c 'grep -q "option download .85000." "$1" && grep -q "option enabled .0." "$1"' _ "$K2T/out"
+	check "K2: second queue untouched" \
+		[ "$(sed -n "/^config queue 'second'/,\$p" "$K2T/out")" = "$(sed -n "/^config queue 'second'/,\$p" "$K2T/sqm")" ]
+	sed -f "$K2S" "$K2T/out" > "$K2T/out2"
+	check "K2: sed is idempotent on its own output" \
+		[ "$(sort "$K2T/out")" = "$(sort "$K2T/out2")" ]
+	rm -rf "$K2T"
+fi
+
+# K2b (v3.2.3): follow the cellular WAN device (ccmniN) via iface hotplug; 150/40 defaults
+K2H="$TOP/package/mt6890-sqm-scripts/files/sqm-wan-iface"
+K2D="$TOP/package/mt6890-sqm-scripts/files/sqm-defaults.sed"
+K2R="$TOP/../build/verify-rootfs/etc/config/sqm"
+check "K2b: hotplug file exists" [ -f "$K2H" ]
+check "K2b: hotplug has no top-level exit/return" \
+	sh -c '! grep -qE "^(exit|return)([[:space:]]|$)" "$1"' _ "$K2H"
+check "K2b: hotplug references network.interface.wan" has "$K2H" "network.interface.wan"
+check "K2b: hotplug references sqm.@queue[0].interface" has "$K2H" 'sqm.@queue[0].interface'
+check "K2b: hotplug is a POSIX sh function called at the end" \
+	sh -c 'sh -n "$1" && [ "$(tail -n 1 "$1")" = "sqm_wan_iface_main" ]' _ "$K2H"
+check "K2b: Makefile installs 20-sqm-wan-iface as DATA (0644)" \
+	sh -c 'grep -q "INSTALL_DATA.*sqm-wan-iface.*etc/hotplug.d/iface/20-sqm-wan-iface" "$1"' _ "$K2M"
+check "K2b: Makefile applies sqm-defaults.sed" has "$K2M" 'sed -i -f $(CURDIR)/files/sqm-defaults.sed $(1)/etc/config/sqm'
+check "K2b: sqm-defaults.sed shipped" [ -f "$K2D" ]
+if [ -f "$K2R" ] && [ -f "$K2D" ]; then
+	K2U="$(mktemp -d "${TMPDIR:-/tmp}/ti-k2b.XXXXXX")" || bad "K2b: mktemp failed"
+	if [ -d "$K2U" ]; then
+		cp "$K2R" "$K2U/sqm"
+		sed -i -f "$K2S" "$K2U/sqm"
+		sed -i -f "$K2D" "$K2U/sqm"
+		check "K2b: section renamed to 'wan'" grep -qx "config queue 'wan'" "$K2U/sqm"
+		check "K2b: no eth1-named section left" sh -c '! grep -q "^config queue .eth1." "$1"' _ "$K2U/sqm"
+		check "K2b: download 150000" sh -c 'grep -q "option download .150000." "$1" && ! grep -q "85000" "$1"' _ "$K2U/sqm"
+		check "K2b: upload 40000" sh -c 'grep -q "option upload .40000." "$1" && ! grep -q "option upload .10000." "$1"' _ "$K2U/sqm"
+		check "K2b: enabled stays 0" grep -q "option enabled .0." "$K2U/sqm"
+		check "K2b: interface option kept" grep -q "option interface" "$K2U/sqm"
+		check "K2b: simple.qos/fq_codel still set" \
+			sh -c 'grep -q "option script .simple.qos." "$1" && grep -q "option qdisc .fq_codel." "$1"' _ "$K2U/sqm"
+		check "K2b: header comment on line 1" \
+			sh -c 'head -n 1 "$1" | grep -qF "# DWR-2000M: interface is set to the cellular WAN device (ccmniN) by /etc/hotplug.d/iface/20-sqm-wan-iface on every wan ifup"' _ "$K2U/sqm"
+		cp "$K2U/sqm" "$K2U/once"
+		sed -i -f "$K2D" "$K2U/sqm"
+		check "K2b: sed idempotent" cmp -s "$K2U/once" "$K2U/sqm"
+		rm -rf "$K2U"
+	fi
+else
+	bad "K2b: fixture $K2R or $K2D missing"
+fi
+
+# K3 (v3.2.3): lua and libstdc++ come from 24.10, not from the vendor packages
+K3W="$TOP/package/vendor/vendor-mtwifi-fw/Makefile"
+K3M="$TOP/package/vendor/vendor-modem-stack/Makefile"
+k3inst() { sed -n "/^define Package\/$2\/install/,/^endef/p" "$1"; }
+check "K3: vendor-mtwifi-fw has no CONFLICTS line" hasnt "$K3W" "CONFLICTS"
+check "K3: vendor-mtwifi-fw DEPENDS has +lua" \
+	sh -c 'grep "^  DEPENDS:=" "$1" | grep -qE "\+lua( |$)"' _ "$K3W"
+check "K3: vendor-mtwifi-fw install recipe has no usr/bin/lua line" \
+	sh -c '! sed -n "/^define Package\/vendor-mtwifi-fw\/install/,/^endef/p" "$1" | grep -q "usr/bin/lua"' _ "$K3W"
+check "K3: vendor-mtwifi-fw still installs datconf, sbin/wifi, lua modules, lib/wifi" \
+	sh -c 'r=$(sed -n "/^define Package\/vendor-mtwifi-fw\/install/,/^endef/p" "$1"); echo "$r" | grep -q "usr/bin/datconf" && echo "$r" | grep -q "sbin/wifi" && echo "$r" | grep -q "usr/lib/lua/\*.lua" && echo "$r" | grep -q "lib/wifi/\*.lua"' _ "$K3W"
+check "K3b: vendor-mtwifi-fw install recipe does not install nixio.so" \
+	sh -c '! sed -n "/^define Package\/vendor-mtwifi-fw\/install/,/^endef/p" "$1" | grep -q "nixio"' _ "$K3W"
+check "K3b: vendor-mtwifi-fw DEPENDS has +luci-lib-nixio" \
+	sh -c 'grep "^  DEPENDS:=" "$1" | grep -qE "\+luci-lib-nixio( |$)"' _ "$K3W"
+check "K3b: vendor-mtwifi-fw still installs datconf.so and ioctl_helper.so" \
+	sh -c 'r=$(sed -n "/^define Package\/vendor-mtwifi-fw\/install/,/^endef/p" "$1"); echo "$r" | grep -q "lua/datconf.so" && echo "$r" | grep -q "lua/ioctl_helper.so"' _ "$K3W"
+check "K3b: vendor-mtwifi-fw install recipe names none of nixio/iwinfo/lucihttp/ubus .so" \
+	sh -c '! sed -n "/^define Package\/vendor-mtwifi-fw\/install/,/^endef/p" "$1" | grep -qE "(nixio|iwinfo|lucihttp|ubus)\.so"' _ "$K3W"
+check "K3: vendor-modem-stack install recipe has no libstdc++" \
+	sh -c '! sed -n "/^define Package\/vendor-modem-stack\/install/,/^endef/p" "$1" | grep -q "libstdc++"' _ "$K3M"
+check "K3: vendor-modem-stack skips the stock libstdc++ via VENDOR_SKIP_LIBS" \
+	sh -c 'grep -q "^VENDOR_SKIP_LIBS:=libstdc++.so.6\*" "$1" && sed -n "/^define Package\/vendor-modem-stack\/install/,/^endef/p" "$1" | grep -q "rm -f.*VENDOR_SKIP_LIBS"' _ "$K3M"
+check "K3: vendor-modem-stack DEPENDS has +libstdcpp" \
+	sh -c 'grep -A1 "^  DEPENDS:=" "$1" | grep -qF "+libstdcpp"' _ "$K3M"
+check "K3: no vendor Makefile CONFLICTS" \
+	sh -c '! grep -q "^ *CONFLICTS" "$1"/package/vendor/*/Makefile' _ "$TOP"
+check "K3: no vendor Makefile install recipe names libstdc++ or usr/bin/lua" \
+	sh -c 'for f in "$1"/package/vendor/*/Makefile; do sed -n "/^define Package\/.*\/install/,/^endef/p" "$f"; done | grep -qE "libstdc\+\+|usr/bin/lua" && exit 1; exit 0' _ "$TOP"
+check "K3: vendor-compat-libs has no libstdc++ or lua installs" \
+	sh -c '! grep -qE "libstdc|usr/bin/lua" "$1"/package/vendor/vendor-compat-libs/Makefile' _ "$TOP"
 
 # H4(b): the maintainer must enable the busybox hostname applet in .config
 echo "AUDIT .config line the maintainer must set (do not edit .config here): CONFIG_BUSYBOX_CONFIG_HOSTNAME=y"

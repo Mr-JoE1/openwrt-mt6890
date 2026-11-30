@@ -2,4 +2,4 @@ build/
 openwrt/
 evidence/
 /bin/
-package/vendor/
+package/vendor/*/files/

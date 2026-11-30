@@ -1,0 +1,30 @@
+#!/bin/sh
+# /etc/hotplug.d/iface/20-sqm-wan-iface (mode 0644: hotplug scripts are SOURCED
+# by /sbin/hotplug-call, so no top-level exit/return - everything is in a function).
+#
+# DWR-2000M: the WAN is the cellular data call (proto mtkmipc); the modem assigns
+# the ccmniN index per call. Point the first sqm queue at that device on every
+# wan ifup/ifupdate and restart sqm if it is enabled.
+
+sqm_wan_iface_main() {
+	[ "$ACTION" = ifup ] || [ "$ACTION" = ifupdate ] || return 0
+	[ "$INTERFACE" = wan ] || return 0
+
+	local dev cur
+	dev=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device')
+	[ -n "$dev" ] || return 0
+
+	cur=$(uci -q get 'sqm.@queue[0].interface')
+	if [ "$cur" != "$dev" ]; then
+		uci set "sqm.@queue[0].interface=$dev" &&
+			uci commit sqm &&
+			logger -t sqm-wan "sqm queue -> $dev"
+	fi
+
+	if [ "$(uci -q get 'sqm.@queue[0].enabled')" = 1 ] && [ -x /etc/init.d/sqm ]; then
+		/etc/init.d/sqm restart
+	fi
+	return 0
+}
+
+sqm_wan_iface_main
