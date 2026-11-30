@@ -7,9 +7,12 @@
 <h3>OpenWrt 24.10 for the D-Link DWR-2000M A3 (MediaTek MT6890 · Dimensity T750)</h3>
 
 <p><strong>A current, open OpenWrt on a 5G CPE the vendor stopped updating.</strong></p>
+
+<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="60" width="257"></a>
+
 <p>Stock kernel and modem firmware stay. The userspace becomes OpenWrt 24.10.8 with LuCI,<br>a VPN / SQM / diagnostics catalog, and A/B slots that keep the stock firmware one reboot away.</p>
 
-[![Latest release](https://img.shields.io/github/v/release/Mr-JoE1/openwrt-mt6890?sort=semver&display_name=tag&color=00c27a&label=release)](https://github.com/Mr-JoE1/openwrt-mt6890/releases/latest) [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10.8-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/releases/24.10/notes-24.10.8) [![Validated on device](https://img.shields.io/badge/on--device%20checks-102%20·%200%20failed-00c27a)](scripts/device-validate.sh) [![Mocked tests](https://img.shields.io/badge/mocked%20tests-1426%20·%200%20failed-00c27a)](#tests) [![License: MIT](https://img.shields.io/github/license/Mr-JoE1/openwrt-mt6890?color=blue)](LICENSE) [![Platform](https://img.shields.io/badge/target-mt6890%2Fvk419-555)](target/linux/mt6890) [![Buy Me A Coffee](https://img.shields.io/badge/buy%20me%20a%20coffee-support-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/mrjo3)
+[![Latest release](https://img.shields.io/github/v/release/Mr-JoE1/openwrt-mt6890?sort=semver&display_name=tag&color=00c27a&label=release)](https://github.com/Mr-JoE1/openwrt-mt6890/releases/latest) [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10.8-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/releases/24.10/notes-24.10.8) [![Validated on device](https://img.shields.io/badge/on--device%20checks-102%20·%200%20failed-00c27a)](scripts/device-validate.sh) [![Mocked tests](https://img.shields.io/badge/mocked%20tests-1426%20·%200%20failed-00c27a)](#tests) [![License: MIT](https://img.shields.io/github/license/Mr-JoE1/openwrt-mt6890?color=blue)](LICENSE) [![Platform](https://img.shields.io/badge/target-mt6890%2Fvk419-555)](target/linux/mt6890)
 
 <p>
   <a href="https://github.com/Mr-JoE1/openwrt-mt6890/wiki"><b>📖 Docs</b></a> ·
@@ -153,10 +156,19 @@ This port is built and maintained in spare time, on hardware the vendor abandone
 router back to life, you can [**buy me a coffee ☕**](https://buymeacoffee.com/mrjo3) — it funds the next
 device teardown. Starring the repo and filing good bug reports helps just as much.
 
-<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="48" width="206"></a>
+<div align="center">
+<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="54" width="231"></a>
+</div>
 
 ## License
 
 MIT for everything in this repository. The vendor kernel, modules, modem stack and Wi-Fi firmware keep their original
 licenses and are not distributed here. Port by Maher ([@Mr-JoE1](https://github.com/Mr-JoE1)). Not affiliated with
 D-Link or MediaTek.
+
+<div align="center">
+<br>
+<sub>Built for a router the vendor left behind.</sub>
+<br><br>
+<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="48" width="206"></a>
+</div>
