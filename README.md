@@ -27,6 +27,13 @@
 
 ## Install
 
+<div align="center">
+<a href="https://www.youtube.com/watch?v=UjxqD_XZX-8" title="Watch the full install, first boot & recovery walkthrough">
+<img src="https://img.youtube.com/vi/UjxqD_XZX-8/maxresdefault.jpg" alt="Watch: OpenWrt on the DWR-2000M A3 — full install walkthrough" width="70%">
+</a>
+<br><sub>▶ Full install, first boot &amp; recovery — 2:44</sub>
+</div>
+
 ```sh
 curl -fsSL https://mr-joe1.github.io/openwrt-mt6890/install.sh | sh        # Linux / macOS / WSL, PC on the router's LAN
 ```
