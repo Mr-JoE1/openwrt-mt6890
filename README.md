@@ -9,7 +9,7 @@
 <p><strong>A current, open OpenWrt on a 5G CPE the vendor stopped updating.</strong></p>
 <p>Stock kernel and modem firmware stay. The userspace becomes OpenWrt 24.10.8 with LuCI,<br>a VPN / SQM / diagnostics catalog, and A/B slots that keep the stock firmware one reboot away.</p>
 
-[![Latest release](https://img.shields.io/github/v/release/Mr-JoE1/openwrt-mt6890?sort=semver&display_name=tag&color=00c27a&label=release)](https://github.com/Mr-JoE1/openwrt-mt6890/releases/latest) [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10.8-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/releases/24.10/notes-24.10.8) [![Validated on device](https://img.shields.io/badge/on--device%20checks-102%20·%200%20failed-00c27a)](scripts/device-validate.sh) [![Mocked tests](https://img.shields.io/badge/mocked%20tests-1426%20·%200%20failed-00c27a)](#tests) [![License: MIT](https://img.shields.io/github/license/Mr-JoE1/openwrt-mt6890?color=blue)](LICENSE) [![Platform](https://img.shields.io/badge/target-mt6890%2Fvk419-555)](target/linux/mt6890)
+[![Latest release](https://img.shields.io/github/v/release/Mr-JoE1/openwrt-mt6890?sort=semver&display_name=tag&color=00c27a&label=release)](https://github.com/Mr-JoE1/openwrt-mt6890/releases/latest) [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10.8-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/releases/24.10/notes-24.10.8) [![Validated on device](https://img.shields.io/badge/on--device%20checks-102%20·%200%20failed-00c27a)](scripts/device-validate.sh) [![Mocked tests](https://img.shields.io/badge/mocked%20tests-1426%20·%200%20failed-00c27a)](#tests) [![License: MIT](https://img.shields.io/github/license/Mr-JoE1/openwrt-mt6890?color=blue)](LICENSE) [![Platform](https://img.shields.io/badge/target-mt6890%2Fvk419-555)](target/linux/mt6890) [![Buy Me A Coffee](https://img.shields.io/badge/buy%20me%20a%20coffee-support-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/mrjo3)
 
 <p>
   <a href="https://github.com/Mr-JoE1/openwrt-mt6890/wiki"><b>📖 Docs</b></a> ·
@@ -146,6 +146,14 @@ before it is tagged. Nothing is released without the on-device validator at 0 fa
 Issues and PRs are welcome — a bug report with `logread`, `mt6890-bootctl status` and the `device-validate.sh` output
 is the fastest path. The rules for changes are in [CONTRIBUTING.md](CONTRIBUTING.md). Other MT6890 / T750 devices
 (Quectel RG500L family) share most of this design; open an issue with your unit's `/proc/mtd` and `uname -a`.
+
+## Support
+
+This port is built and maintained in spare time, on hardware the vendor abandoned. If it brought your
+router back to life, you can [**buy me a coffee ☕**](https://buymeacoffee.com/mrjo3) — it funds the next
+device teardown. Starring the repo and filing good bug reports helps just as much.
+
+<a href="https://buymeacoffee.com/mrjo3"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-mrjo3-ffdd00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
 
 ## License
 
