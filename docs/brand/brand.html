@@ -1,0 +1,74 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="base.css">
+<style>
+.c{font-family:P}
+.k{font-family:K;font-weight:700}
+</style></head><body>
+<!-- HERO 1600x560 -->
+<div id="hero" class="c" style="width:1600px;height:560px"><div class="m"></div>
+<div class="tag" style="top:46px">field notes · openwrt-mt6890</div>
+<h1 style="top:92px;font-size:72px;line-height:1.1">OpenWrt 24.10 on the<br><span class="hl">D-Link DWR-2000M A3</span></h1>
+<div class="sub" style="top:280px;width:520px;font-size:28px;line-height:1.4">5G CPE · MediaTek MT6890 (Dimensity T750).<br>Stock kernel &amp; modem stay; the userspace<br>changes. A/B slots keep stock one reboot away.</div>
+<div class="note" style="right:70px;top:40px;width:300px;height:210px;padding-top:48px;font-size:27px"><div class="tp"></div><div class="r">one line</div>curl … | sh<br>&amp; the router<br>flashes itself</div>
+<svg width="1600" height="560" style="left:200px;top:-10px" fill="none" stroke="#1e2a44" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" font-family="P">
+  <!-- router box -->
+  <g transform="rotate(-1 1180 430)">
+    <rect x="1040" y="380" width="280" height="110" rx="14" fill="#fde3d6"/>
+    <circle cx="1080" cy="435" r="9" fill="#2e8b57" stroke="none"/>
+    <circle cx="1110" cy="435" r="9" fill="#2e8b57" stroke="none"/>
+    <circle cx="1140" cy="435" r="9" fill="#fbe08a" stroke="none"/>
+    <text x="1230" y="445" font-size="28" text-anchor="middle" stroke="none" fill="#1e2a44">DWR-2000M</text>
+    <!-- antenna -->
+    <path d="M1300 380 v-28 m-14 0 h28"/>
+    <path d="M1340 350 a22 22 0 0 1 28 0" stroke="#2f5bd3" stroke-dasharray="8 10"/>
+  </g>
+  <!-- laptop -->
+  <g transform="rotate(1 600 450)">
+    <rect x="470" y="380" width="230" height="130" rx="10" fill="#e6ecf8"/>
+    <path d="M450 510 h270 l-12 20 h-246 z" fill="#e6ecf8"/>
+    <text x="585" y="430" font-size="26" text-anchor="middle" stroke="none" fill="#1e2a44">$ curl … | sh</text>
+    <text x="585" y="470" font-size="22" text-anchor="middle" stroke="none" fill="#2f5bd3">ssh · verify · flash</text>
+  </g>
+  <!-- arrow laptop -> router -->
+  <path d="M730 440 h280 m-14 -12 l14 12 l-14 12" stroke="#2f5bd3"/>
+  <!-- A/B slots -->
+  <g transform="rotate(-1.5 870 470)">
+    <rect x="790" y="470" width="70" height="40" rx="6" fill="#fbe08a"/>
+    <text x="825" y="498" font-size="24" text-anchor="middle" stroke="none">A</text>
+    <rect x="880" y="470" width="70" height="40" rx="6" fill="#ffffff"/>
+    <text x="915" y="498" font-size="24" text-anchor="middle" stroke="none">B</text>
+    <text x="870" y="540" font-size="20" text-anchor="middle" stroke="none" fill="#6f6a60">A/B slots · stock kept</text>
+  </g>
+</svg>
+<div class="foot" style="bottom:30px"><b style="font-size:28px">Mohamed Maher</b><span style="font-size:19px">Mr-JoE1 · openwrt-mt6890</span></div>
+</div>
+
+<!-- SOCIAL CARD 1280x640 -->
+<div id="social" class="c" style="width:1280px;height:640px"><div class="m"></div>
+<div class="tag" style="top:46px">field notes · openwrt-mt6890</div>
+<h1 style="top:90px;font-size:60px;width:760px">OpenWrt 24.10 for a<br><span class="hl">5G CPE</span> left behind</h1>
+<div class="sub" style="top:250px;width:720px;font-size:26px;line-height:1.4">D-Link DWR-2000M A3 · MediaTek MT6890.<br>Stock kernel, new userspace, A/B safe flashing,<br>VPN / SQM / diagnostics — validated on the device.</div>
+<div class="note" style="right:60px;top:60px;width:270px;height:230px;padding-top:50px;font-size:27px"><div class="tp"></div><div class="r">validated</div>102 checks<br>on the router<br>0 failed</div>
+<svg width="1280" height="640" fill="none" stroke="#1e2a44" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" font-family="P">
+  <g transform="rotate(-1 340 460)"><rect x="220" y="420" width="240" height="80" rx="12" fill="#fde3d6"/><text x="340" y="470" font-size="26" text-anchor="middle" stroke="none" fill="#1e2a44">stock 4.19 kernel</text></g>
+  <path d="M470 460 h60 m-14 -12 l14 12 l-14 12" stroke="#2f5bd3"/>
+  <g transform="rotate(1 660 460)"><rect x="540" y="420" width="240" height="80" rx="12" fill="#fbe08a"/><text x="660" y="470" font-size="26" text-anchor="middle" stroke="none" fill="#1e2a44">OpenWrt 24.10</text></g>
+  <path d="M790 460 h60 m-14 -12 l14 12 l-14 12" stroke="#2f5bd3"/>
+  <g transform="rotate(-1 980 460)"><rect x="860" y="420" width="240" height="80" rx="12" fill="#e6ecf8"/><text x="980" y="470" font-size="26" text-anchor="middle" stroke="none" fill="#1e2a44">LuCI · VPN · SQM</text></g>
+</svg>
+<div class="foot" style="bottom:28px"><b style="font-size:28px">Mohamed Maher</b><span style="font-size:19px">github.com/Mr-JoE1/openwrt-mt6890</span></div>
+</div>
+
+<!-- LOGO 600x600 -->
+<div id="logo" class="c" style="width:600px;height:600px;background-size:24px 24px"><div class="m" style="left:52px"></div>
+<div class="k" style="position:absolute;left:84px;top:150px;font-size:64px;line-height:1.1">openwrt<br><span class="hl">mt6890</span></div>
+<svg width="600" height="600" fill="none" stroke="#1e2a44" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" font-family="P">
+  <g transform="rotate(-2 300 400)">
+    <rect x="160" y="360" width="280" height="90" rx="14" fill="#fde3d6"/>
+    <circle cx="200" cy="405" r="8" fill="#2e8b57" stroke="none"/><circle cx="228" cy="405" r="8" fill="#2e8b57" stroke="none"/><circle cx="256" cy="405" r="8" fill="#fbe08a" stroke="none"/>
+    <text x="350" y="413" font-size="26" text-anchor="middle" stroke="none">5G · A/B</text>
+    <path d="M420 360 v-44 m-12 0 h24"/><path d="M396 296 a24 24 0 0 1 48 0" stroke="#2f5bd3" stroke-dasharray="7 9"/>
+  </g>
+</svg>
+<div style="position:absolute;left:84px;bottom:46px;font-family:K;font-size:24px;color:#6f6a60">by Mohamed Maher · Mr-JoE1</div>
+</div>
+</body></html>

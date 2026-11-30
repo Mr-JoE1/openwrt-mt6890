@@ -1,0 +1,17 @@
+@font-face{font-family:K;font-weight:700;src:url(node_modules/@fontsource/kalam/files/kalam-latin-700-normal.woff2)}
+@font-face{font-family:K;font-weight:400;src:url(node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2)}
+@font-face{font-family:P;src:url(node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2)}
+body{margin:0}
+.c{position:relative;background:#faf6ee;background-image:radial-gradient(#d8d2c4 1.6px,transparent 1.6px);background-size:30px 30px;overflow:hidden;color:#1e2a44;font-family:P;margin-bottom:20px}
+.m{position:absolute;left:94px;top:0;bottom:0;width:2px;background:#f0c8c0}
+.tag{position:absolute;left:130px;top:70px;font-family:K;font-size:28px;color:#7a7468;letter-spacing:1px}
+h1{position:absolute;left:130px;top:118px;margin:0;font-family:K;font-weight:700;font-size:66px;line-height:1.12}
+.hl{background:linear-gradient(transparent 55%,#fbe08a 55%,#fbe08a 88%,transparent 88%);padding:0 6px}
+.sub{position:absolute;left:130px;font-size:31px;line-height:1.45}
+.note{position:absolute;background:#fdeea0;transform:rotate(2deg);box-shadow:4px 6px 10px rgba(0,0,0,.12);text-align:center;font-family:K;font-weight:700;font-size:30px;line-height:1.35;box-sizing:border-box}
+.note .tp{position:absolute;top:-14px;left:50%;margin-left:-60px;width:120px;height:30px;background:rgba(170,200,230,.7)}
+.r{color:#d24b3c}
+.foot{position:absolute;left:130px;bottom:52px}
+.foot b{font-family:K;font-weight:700;font-size:36px;display:block}
+.foot span{font-size:24px;color:#6f6a60}
+svg{position:absolute;left:0;top:0}

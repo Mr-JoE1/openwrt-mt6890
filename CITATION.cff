@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "OpenWrt 24.10 for the D-Link DWR-2000M A3 (MediaTek MT6890)"
+message: "If you build on this port, please cite it."
+type: software
+authors:
+  - family-names: Maher
+    given-names: Mohamed
+    alias: Mr-JoE1
+repository-code: "https://github.com/Mr-JoE1/openwrt-mt6890"
+license: MIT
+version: v3.2.3
+date-released: "2026-12-01"
+keywords:
+  - openwrt
+  - 5g
+  - cpe
+  - mediatek
+  - mt6890
+  - dimensity-t750
+  - d-link
+  - dwr-2000m
+  - firmware-porting
+  - a-b-partition
