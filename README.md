@@ -169,6 +169,4 @@ D-Link or MediaTek.
 <div align="center">
 <br>
 <sub>Built for a router the vendor left behind.</sub>
-<br><br>
-<a href="https://buymeacoffee.com/mrjo3" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="48" width="206"></a>
 </div>
