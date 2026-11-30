@@ -198,3 +198,10 @@ Evidence (device, #10c): shipped /etc/config/sqm had `queue 'eth1'`, interface e
 Fix (sqm-scripts 2-mt6890): `files/sqm-wan-iface` -> /etc/hotplug.d/iface/20-sqm-wan-iface (0644, sourced: body in a function, no top-level exit/return). On ifup/ifupdate of `wan` it sets `sqm.@queue[0].interface` to `l3_device`, commits, logs `sqm-wan`, and restarts sqm if enabled. `files/sqm-defaults.sed` renames the first queue to 'wan', download 150000, upload 40000, adds a header comment; enabled stays 0. Test: target-image.sh K2b block (sed run on ../build/verify-rootfs/etc/config/sqm copy).
 
 Checklist: `uci get sqm.@queue[0].interface` equals `ubus call network.interface.wan status | jsonfilter -e '@.l3_device'`; after enabling SQM in LuCI: `tc -s qdisc show dev $(uci get sqm.@queue[0].interface) | grep Sent` is non-zero and increases during a download.
+
+### I1: install.sh
+What: `scripts/install.sh` v1.0.0, the PC-side one-line installer (`curl -fsSL https://mr-joe1.github.io/openwrt-mt6890/install.sh | sh`; flags `--router --release --dir --validate --dry-run --yes`). POSIX sh, needs ssh + curl/wget + sha256sum/shasum.
+Why: stock dropbear has PasswordAuth off and only an ssh-rsa host key; users had no scripted way in. Flow: enable SSH via web `admin/more/ssh_switch` (password read with stty -echo, sent to curl on stdin, never stored), detect stock vs port over ssh, download + sha256-verify img, then stock -> `dwr2000m-flash.sh flash <GitHub URL> <sha>` (router fetches with TLS wget), port -> ssh-cat image + `sysupgrade -n`; reboot wait, `mt6890-bootctl confirm`, release banner.
+Safety: type FLASH (skip only with --yes), `--dry-run` is read-only (prints would-run lines), private known_hosts (`~/.ssh/known_hosts_dwr2000m`, host key forgotten after reboot), sha mismatch refuses.
+Test: `sh scripts/tests/install.sh` (fake ssh/curl/sha256sum shims, no network; 57 asserts: users admin/root, ssh-rsa options, no password in argv/files, mismatch -> no flash, ssh_get off -> switch on, dry-run no flash/sysupgrade, sh/dash -n).
+Not covered: real device run (needs a router); OpenSSH < 7.6 gets StrictHostKeyChecking=no.
